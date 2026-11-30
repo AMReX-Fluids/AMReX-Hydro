@@ -56,7 +56,8 @@ What the solver provides
 At a wall the extension gives a free contact line: the interface meets the wall at whatever angle it
 has, while extrapolated values would impose 90 degrees. At an outflow it continues the interface
 smoothly. The planes are extended beyond the wall cells within ``PLIC::wall_nsearch`` cells, along
-the face, of the interface, and beyond the others a ghost cell takes the value of its wall cell: at
+the face, of the interface, and beyond the others a ghost cell takes the value of its wall cell (at
+an edge or a corner, the mean of the ghost cells next to it across each face it lies beyond): at
 a shallow angle the extended plane would cross the ghost layers further from the contact line, where
 no reconstruction stencil of an interface cell reaches. A ghost value depends on cells further along
 the wall than one box holds, so ``FillWallGhosts`` works on a whole level, and its result does not

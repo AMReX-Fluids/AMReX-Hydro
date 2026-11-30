@@ -146,7 +146,8 @@ void CheckCourantNumber (AMREX_D_DECL(amrex::MultiFab const& umac,
  *        and for an interface uniform along a face, the value of the ghost cell next to it.
  *
  * The planes are extended beyond the wall cells within wall_nsearch cells, along the face, of the
- * interface; beyond the others a ghost cell takes the value of its wall cell. At a shallow angle the
+ * interface; beyond the others a ghost cell takes the value of its wall cell, or, beyond several
+ * faces, the mean of the ghost cells next to it across each of them. At a shallow angle the
  * extended plane would cross the ghost layers further from the contact line than that, where no
  * reconstruction stencil of an interface cell reaches. The search reads no cell beyond a face whose
  * ghost cells are kept, and a ghost cell beyond a wall and such a face keeps its value.

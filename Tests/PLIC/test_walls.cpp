@@ -406,7 +406,9 @@ void check_wall_symmetry ()
 // with walls on every face: the ghost cells, those beyond an edge or corner with a z wall included,
 // take the values of the cells beyond the z walls' faces, so that F stays uniform in z. Cylinders cut
 // by the low x wall and near it, where the search along a z wall finds planes that the search along
-// the x wall does not.
+// the x wall does not. The interface stays away from the y walls, so this checks the x/z edges: an
+// interface uniform in z stays so beyond any x/y edge and corner whatever their values, and
+// check_plane_through_walls checks those.
 void check_uniform_in_z ()
 {
     const Geometry geom = unit_geometry(n, IntVect(0));
@@ -440,7 +442,7 @@ void check_uniform_in_z ()
         Print() << "  largest variation in z of an interface uniform in z, cylinder at x = " << cx << " " << e << "\n";
         err = max(err, e);
     }
-    check(err < roundoff_tol, "wall ghost cells keep an interface uniform in z, at edges and corners too");
+    check(err < roundoff_tol, "wall ghost cells keep an interface uniform in z, at the edges with the z walls too");
 }
 #endif
 

@@ -954,8 +954,8 @@ wall_candidate(const amrex::IntVect& c,
  *        atan(1/wall_nsearch). Below that, the interface runs inside the wall layer near the
  *        contact line, and the planes are those of the nearest wall cells where the one-sided
  *        height function of wall_layer_normal holds. All the equally near cells give their plane,
- *        so that no direction is preferred. No plane reads ghost cells, so one pass of the fill is
- *        enough.
+ *        so that no direction is preferred. No plane reads ghost cells, so the search runs once per
+ *        wall, before the phases of the fill.
  *
  * \tparam Normal the normal scheme
  * \param iwall index along dir of the wall-adjacent interior cell
