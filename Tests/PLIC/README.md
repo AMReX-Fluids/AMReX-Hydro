@@ -88,6 +88,8 @@ own way: the prescribed velocities, the time step and the refinement tags.
 - `FillWallGhosts` keeps the symmetries of a curved interface meeting walls on every face (swapping x
   and y, x and z, mirroring in x), at edges and corners too, with each reconstruction: no face or
   direction along a wall is preferred; boxes that share a wall ghost cell give it the same value.
+- in 3D, `FillWallGhosts` keeps a curved interface uniform in z (a cylinder along z, cut by the
+  low x wall or near it) uniform in z in every ghost cell, at the edges with the z walls too.
 - `SharpFaceDensity` balances gravity normal to a planar interface: the curl of `rho_face g`
   vanishes (in every component over random planes), its ghost faces are left as they are, and over
   several F it is the mean of their densities;

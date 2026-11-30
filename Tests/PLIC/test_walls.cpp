@@ -401,6 +401,51 @@ void check_wall_symmetry ()
     check(err < roundoff_tol, "wall ghost cells keep the symmetries of the interface");
 }
 
+#if AMREX_SPACEDIM == 3
+// An interface uniform in z, a cylinder along z of radius 0.3 about (cx, cy) as a ramp of two cells,
+// with walls on every face: the ghost cells, those beyond an edge or corner with a z wall included,
+// take the values of the cells beyond the z walls' faces, so that F stays uniform in z. Cylinders cut
+// by the low x wall and near it, where the search along a z wall finds planes that the search along
+// the x wall does not. The interface stays away from the y walls, so this checks the x/z edges: an
+// interface uniform in z stays so beyond any x/y edge and corner whatever their values, and
+// check_plane_through_walls checks those.
+void check_uniform_in_z ()
+{
+    const Geometry geom = unit_geometry(n, IntVect(0));
+    const Box domain = geom.Domain();
+    BoxArray ba(domain);
+    ba.maxSize(8);
+    DistributionMapping dm(ba);
+    const int ng = PLIC::nGrowF(reconstruction);
+    const auto geomdata = geom.data();
+    Real err = 0.0_rt;
+    for (const Real cx : {0.0_rt, 0.15_rt, 0.4_rt, 0.55_rt}) {
+        const Real cy = 0.43_rt;
+        MultiFab F(ba, dm, 1, ng);
+        auto const& fm = F.arrays();
+        ParallelFor(F, F.nGrowVect(), [=] AMREX_GPU_DEVICE (int b, int i, int j, int k) noexcept {
+            const Real x = geomdata.ProbLo(0) + (static_cast<Real>(Clamp(i, 0, n - 1)) + 0.5_rt) * geomdata.CellSize(0) - cx;
+            const Real y = geomdata.ProbLo(1) + (static_cast<Real>(Clamp(j, 0, n - 1)) + 0.5_rt) * geomdata.CellSize(1) - cy;
+            fm[b](i, j, k) = Clamp(0.5_rt + (0.3_rt - std::sqrt(x * x + y * y)) / (2.0_rt * geomdata.CellSize(0)),
+                                   0.0_rt, 1.0_rt);
+        });
+        Gpu::streamSynchronize();
+        PLIC::FillWallGhosts(F, geom, uniform_bc(BCType::foextrap), reconstruction);
+        // Gathered on one box, then each cell compared with the cell of its column at k = 0
+        const BoxArray gathered_ba(grow(domain, ng));
+        MultiFab G(gathered_ba, DistributionMapping(gathered_ba), 1, 0);
+        G.ParallelCopy(F, 0, 0, 1, ng, 0);
+        const Real e = max_over(G, valid_only,
+                                [=] AMREX_GPU_DEVICE (Array4<Real const> const& a, int i, int j, int k) noexcept -> Real {
+            return std::abs(a(i, j, k) - a(i, j, 0));
+        });
+        Print() << "  largest variation in z of an interface uniform in z, cylinder at x = " << cx << " " << e << "\n";
+        err = max(err, e);
+    }
+    check(err < roundoff_tol, "wall ghost cells keep an interface uniform in z, at the edges with the z walls too");
+}
+#endif
+
 } // namespace
 
 void check_walls ()
@@ -415,6 +460,9 @@ void check_walls ()
     check_plane_near_edge();
     check_layout_independence();
     check_wall_symmetry();
+#if AMREX_SPACEDIM == 3
+    check_uniform_in_z();
+#endif
 }
 
 } // namespace plic_test

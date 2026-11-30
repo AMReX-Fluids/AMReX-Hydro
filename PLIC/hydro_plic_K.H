@@ -331,12 +331,12 @@ AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE amrex::Real plane_volume_in(const amrex
 /**
  * \brief Volume fraction of the ghost cell g beyond the wall, from the plane (m, alpha) of cell ref
  *        (see wall_contact_planes). The ghost takes the change of the plane's volume from the wall
- *        cell anchor: the same as the plane's volume at g for a planar interface, and the value of
- *        the anchor where the plane does not vary across the wall, whichever cell the plane comes
+ *        cell ref: the same as the plane's volume at g for a planar interface, and the value of
+ *        the wall cell where the plane does not vary across the wall, whichever cell the plane comes
  *        from, so that a flow uniform normal to the wall stays uniform.
  *
- * \param F_w volume fraction of the anchor
- * \param V_w plane_volume_in(anchor, ref, m, alpha), the same for every ghost cell of the anchor
+ * \param F_w volume fraction of the wall cell
+ * \param V_w plane_volume_in(ref, ref, m, alpha), the same for every ghost cell of the wall cell
  */
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE amrex::Real wall_ghost_fraction(const amrex::IntVect& g,
                                                                          const amrex::IntVect& ref,

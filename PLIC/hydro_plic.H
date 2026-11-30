@@ -140,11 +140,14 @@ void CheckCourantNumber (AMREX_D_DECL(amrex::MultiFab const& umac,
  *        angle it has: a free contact line. Extrapolated values impose 90 degrees instead, and the
  *        inconsistent normals near the wall unbalance gravity at a tilted interface. At an outflow the
  *        interface continues smoothly. The result does not depend on the box layout, or on the order
- *        of the faces: a ghost cell beyond several (an edge or a corner) takes the mean of their
- *        values, over those that extend a plane to it, which for a planar interface is the plane.
+ *        of the faces. A ghost cell beyond several (an edge or a corner) is filled from the ghost
+ *        cells beyond all but one of them, each face extending its planes across itself only, and
+ *        takes the mean over the faces that extend a plane to it: for a planar interface the plane,
+ *        and for an interface uniform along a face, the value of the ghost cell next to it.
  *
  * The planes are extended beyond the wall cells within wall_nsearch cells, along the face, of the
- * interface; beyond the others a ghost cell takes the value of its wall cell. At a shallow angle the
+ * interface; beyond the others a ghost cell takes the value of its wall cell, or, beyond several
+ * faces, the mean of the ghost cells next to it across each of them. At a shallow angle the
  * extended plane would cross the ghost layers further from the contact line than that, where no
  * reconstruction stencil of an interface cell reaches. The search reads no cell beyond a face whose
  * ghost cells are kept, and a ghost cell beyond a wall and such a face keeps its value.

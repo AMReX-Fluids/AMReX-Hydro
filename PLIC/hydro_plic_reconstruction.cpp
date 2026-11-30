@@ -90,18 +90,22 @@ struct PlaneTag {
     [[nodiscard]] AMREX_GPU_HOST_DEVICE amrex::Box const& box () const noexcept { return bx; }
 };
 
-//! One box of the copy w and of the sums of the ghost values acc, over its valid cells bx
-struct MeanTag {
-    amrex::Array4<amrex::Real const> w;
-    amrex::Array4<amrex::Real> acc;
+//! One box of the copy w, written, and of the sums of the ghost values acc, over the cells bx
+struct FinalTag {
+    amrex::Array4<amrex::Real> w;
+    amrex::Array4<amrex::Real const> acc;
     amrex::Box bx;
     [[nodiscard]] AMREX_GPU_HOST_DEVICE amrex::Box const& box () const noexcept { return bx; }
 };
 
-//! The nearest cell of b to c
-AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE amrex::IntVect nearest_in (amrex::Box const& b, amrex::IntVect const& c) noexcept
+//! The number of directions in which c lies beyond the domain: in the copy, the walls it lies beyond
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE int walls_beyond (amrex::IntVect const& c, amrex::Box const& domain) noexcept
 {
-    return amrex::max(amrex::min(c, b.bigEnd()), b.smallEnd());
+    int n = 0;
+    for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+        n += static_cast<int>(c[d] < domain.smallEnd(d) || c[d] > domain.bigEnd(d));
+    }
+    return n;
 }
 
 //! Set the boxes of the tags to their values
@@ -185,9 +189,13 @@ void FitPlanesImpl (amrex::MultiFab& plane, amrex::MultiFab const& F, int ngrow)
 // A ghost value depends on cells further along the wall than F has ghost cells, so that F alone
 // would give different values in neighbouring boxes. The fill therefore works on a copy of the boxes
 // that touch a wall, extended through it: each wall ghost cell belongs to one box, and its ghost
-// layers cover the whole search. Each wall reads only cells in the domain, beyond itself or beyond
-// a periodic face, so the walls do not depend on one another or on their order, and a ghost cell
-// beyond several walls (an edge or a corner) takes the mean over those that extend a plane to it.
+// layers cover the whole search. Each wall searches only cells in the domain, beyond itself or
+// beyond a periodic face. The ghost cells are then filled in phases, by the number of walls they lie
+// beyond: faces, then edges, then corners. In each phase a wall extends its planes across itself
+// only, from its wall cells filled in the phase before (beyond the other walls of an edge or
+// corner), so that an interface uniform along a wall stays uniform at its edges. Within a phase the
+// walls do not depend on one another or on their order: a ghost cell takes the mean over those that
+// extend a plane to it.
 // The result does not depend on the box layout, except near a coarse/fine boundary: past it the
 // copy holds no more ghost layers of data than F, and the search only takes planes whose stencil
 // lies on data.
@@ -323,18 +331,26 @@ void FillWallGhostsImpl (amrex::MultiFab& a_F, amrex::Geometry const& geom, Wall
     // the ghost values of the walls that extend a plane to the cell, and their number
     amrex::MultiFab acc(ext_ba, ext_dm, 2, 0);
     auto const& acc_ma = acc.arrays();
-    amrex::Vector<detail::MeanTag> mean_tags;
+    amrex::Vector<amrex::Array4BoxValTag<amrex::Real>> acc_zero_tags;
     for (amrex::MFIter mfi(acc); mfi.isValid(); ++mfi) {
         for (amrex::Box const& b : beyond_walls(mfi.validbox())) {
-            mean_tags.push_back({work.const_array(mfi), acc.array(mfi), b});
+            for (int c = 0; c < 2; ++c) {
+                acc_zero_tags.push_back({amrex::Array4<amrex::Real>(acc.array(mfi), c), b, 0.0_rt});
+            }
         }
     }
-    const amrex::TagVector<detail::MeanTag> mean_tv(mean_tags);
-    amrex::ParallelFor(mean_tv, [=] AMREX_GPU_DEVICE (int i, int j, int k, detail::MeanTag const& g) noexcept
-    {
-        g.acc(i, j, k, 0) = 0.0_rt;
-        g.acc(i, j, k, 1) = 0.0_rt;
-    });
+    detail::SetBoxes(amrex::TagVector<amrex::Array4BoxValTag<amrex::Real>>(acc_zero_tags));
+
+    // What the search of each wall leaves to the extension of its planes, which runs in phases: the
+    // arrays the planes read, which hold the views of plane_tv (moving them keeps their data)
+    struct WallFill {
+        int dir;
+        int sgn;
+        amrex::Vector<amrex::IArrayBox> near, cand;
+        amrex::Vector<amrex::FArrayBox> cand_plane;
+        amrex::TagVector<detail::PlaneTag> plane_tv;
+    };
+    std::vector<WallFill> fills;
 
     for (int dir = 0; dir < AMREX_SPACEDIM; ++dir) {
         for (int sgn = -1; sgn <= 1; sgn += 2) {
@@ -342,9 +358,6 @@ void FillWallGhostsImpl (amrex::MultiFab& a_F, amrex::Geometry const& geom, Wall
                 continue;
             }
             const int iwall = (sgn < 0) ? domain.smallEnd(dir) : domain.bigEnd(dir);
-            // The cells beyond none of the other walls
-            amrex::Box nowall_other = nowall;
-            nowall_other.grow(dir, unbounded);
             // The cells the fill of this wall may read: in the domain, or beyond this wall or a
             // periodic face. Beyond another face F holds data only in the ghost cells of some
             // boxes, which would make the fill depend on the box layout.
@@ -495,7 +508,6 @@ void FillWallGhostsImpl (amrex::MultiFab& a_F, amrex::Geometry const& geom, Wall
             const amrex::TagVector<amrex::Array4BoxValTag<int>> ones_tv(ones);
             const amrex::TagVector<amrex::Array4BoxValTag<int>> zeros_tv(zeros);
             const amrex::TagVector<detail::CandTag> cand_tv(cand_tags);
-            const amrex::TagVector<detail::PlaneTag> plane_tv(plane_tags);
             detail::SetBoxes(ones_tv);
             detail::SetBoxes(zeros_tv);
             amrex::ParallelFor(cand_tv, [=] AMREX_GPU_DEVICE (int i, int j, int k, detail::CandTag const& g) noexcept
@@ -510,15 +522,34 @@ void FillWallGhostsImpl (amrex::MultiFab& a_F, amrex::Geometry const& geom, Wall
                 g.pl(i, j, k, 3) = alpha;
             });
 
-            // The plane of each wall cell, the mean of the equally near planes found, extended to the
-            // ghost cells beyond it. Each ghost value keeps the offset of the wall cell from the plane
-            // (exact for a uniform normal to the wall), from the nearest wall cell not beyond another
-            // wall.
-            amrex::ParallelFor(plane_tv, [=] AMREX_GPU_DEVICE (int i, int j, int k, detail::PlaneTag const& g) noexcept
+            fills.push_back({dir, sgn, std::move(detail::filtered_in_scratch ? near_scratch : near), std::move(cand),
+                             std::move(cand_plane), amrex::TagVector<detail::PlaneTag>(plane_tags)});
+        }
+    }
+
+    // The ghost cells beyond p walls, in phase p. Each wall cell beyond p - 1 other walls (inside
+    // for p = 1) takes the mean of the equally near planes found, which is extended across this
+    // wall to the ghost cells beyond it: each ghost value keeps the offset of the wall cell from the
+    // plane (exact for a uniform normal to the wall). The wall cell holds the value of phase p - 1,
+    // so that the planes of a wall are never extended across another. A ghost cell without a plane
+    // takes the mean of the values across each wall it lies beyond, its wall cells.
+    amrex::Vector<detail::FinalTag> final_tags;
+    for (amrex::MFIter mfi(work); mfi.isValid(); ++mfi) {
+        for (amrex::Box const& b : beyond_walls(mfi.validbox())) {
+            final_tags.push_back({work.array(mfi), acc.const_array(mfi), b});
+        }
+    }
+    const amrex::TagVector<detail::FinalTag> final_tv(final_tags);
+    for (int p = 1; p <= AMREX_SPACEDIM; ++p) {
+        for (auto const& wf : fills) {
+            const int dir = wf.dir;
+            const int sgn = wf.sgn;
+            const int iwall = (sgn < 0) ? domain.smallEnd(dir) : domain.bigEnd(dir);
+            amrex::ParallelFor(wf.plane_tv, [=] AMREX_GPU_DEVICE (int i, int j, int k, detail::PlaneTag const& g) noexcept
             {
                 amrex::ignore_unused(k);
                 const amrex::IntVect iv_w(AMREX_D_DECL(i, j, k));
-                if (g.near(iv_w) == 0) {
+                if (detail::walls_beyond(iv_w, domain) != p - 1 || g.near(iv_w) == 0) {
                     return;
                 }
                 // The sum of the planes, in the coordinates of iv_w
@@ -534,9 +565,8 @@ void FillWallGhostsImpl (amrex::MultiFab& a_F, amrex::Geometry const& geom, Wall
                     md /= norm;
                 }
                 alpha /= norm;
-                const amrex::IntVect anchor = detail::nearest_in(nowall_other, iv_w);
-                const amrex::Real Fa = g.w(anchor);
-                const amrex::Real Va = plane_volume_in(anchor, iv_w, m, alpha);
+                const amrex::Real Fa = g.w(iv_w);
+                const amrex::Real Va = plane_volume_in(iv_w, iv_w, m, alpha);
                 amrex::IntVect gc = iv_w;
                 for (int l = g.gbx.smallEnd(dir); l <= g.gbx.bigEnd(dir); ++l) {
                     gc[dir] = l;
@@ -545,21 +575,29 @@ void FillWallGhostsImpl (amrex::MultiFab& a_F, amrex::Geometry const& geom, Wall
                 }
             });
         }
+        amrex::ParallelFor(final_tv, [=] AMREX_GPU_DEVICE (int i, int j, int k, detail::FinalTag const& g) noexcept
+        {
+            amrex::ignore_unused(k);
+            const amrex::IntVect iv(AMREX_D_DECL(i, j, k));
+            if (detail::walls_beyond(iv, domain) != p) {
+                return;
+            }
+            const amrex::Real nplane = g.acc(iv, 1);
+            if (nplane > 0.5_rt) {
+                g.w(iv) = g.acc(iv, 0) / nplane;
+                return;
+            }
+            amrex::Real sum = 0.0_rt;
+            for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+                amrex::IntVect c = iv;
+                c[d] = amrex::Clamp(c[d], domain.smallEnd(d), domain.bigEnd(d));
+                if (c[d] != iv[d]) {
+                    sum += g.w(c);
+                }
+            }
+            g.w(iv) = sum / static_cast<amrex::Real>(p);
+        });
     }
-
-    // The mean of the values of the planes extended to each ghost cell, or without one the value of
-    // its nearest cell not beyond a wall, which is the wall cell of each wall it lies beyond
-    amrex::ParallelFor(mean_tv, [=] AMREX_GPU_DEVICE (int i, int j, int k, detail::MeanTag const& g) noexcept
-    {
-        amrex::ignore_unused(k);
-        const amrex::IntVect iv(AMREX_D_DECL(i, j, k));
-        const amrex::Real nplane = g.acc(iv, 1);
-        if (nplane > 0.5_rt) {
-            g.acc(iv, 0) /= nplane;
-        } else {
-            g.acc(iv, 0) = g.w(detail::nearest_in(nowall, iv));
-        }
-    });
 
     // Back to the ghost cells of F beyond the walls: the parts of the boxes of F with their ghost
     // cells beyond a wall, which may overlap. Each takes the copy as seen from its box: the values of
@@ -584,7 +622,7 @@ void FillWallGhostsImpl (amrex::MultiFab& a_F, amrex::Geometry const& geom, Wall
         out_tags.push_back({a_F.array(fb), back.const_array(mfi), mfi.validbox()});
     }
     detail::CopyBoxes(amrex::TagVector<amrex::Array4PairTag<amrex::Real>>(in_tags));
-    back.ParallelCopy(acc, 0, 0, 1, 0, 0, periodicity);
+    back.ParallelCopy(work, 0, 0, 1, 0, 0, periodicity);
     detail::CopyBoxes(amrex::TagVector<amrex::Array4PairTag<amrex::Real>>(out_tags));
 }
 
