@@ -14,7 +14,6 @@
 #include <AMReX_TagParallelFor.H>
 
 #include <limits>
-#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -88,13 +87,6 @@ struct PlaneTag {
     amrex::Array4<amrex::Real> acc;
     amrex::Box bx;
     amrex::Box gbx;
-    [[nodiscard]] AMREX_GPU_HOST_DEVICE amrex::Box const& box () const noexcept { return bx; }
-};
-
-//! One box of the sums of the ghost values acc, over the cells bx
-struct AccTag {
-    amrex::Array4<amrex::Real> acc;
-    amrex::Box bx;
     [[nodiscard]] AMREX_GPU_HOST_DEVICE amrex::Box const& box () const noexcept { return bx; }
 };
 
@@ -339,29 +331,26 @@ void FillWallGhostsImpl (amrex::MultiFab& a_F, amrex::Geometry const& geom, Wall
     // the ghost values of the walls that extend a plane to the cell, and their number
     amrex::MultiFab acc(ext_ba, ext_dm, 2, 0);
     auto const& acc_ma = acc.arrays();
-    amrex::Vector<detail::AccTag> acc_tags;
+    amrex::Vector<amrex::Array4BoxValTag<amrex::Real>> acc_zero_tags;
     for (amrex::MFIter mfi(acc); mfi.isValid(); ++mfi) {
         for (amrex::Box const& b : beyond_walls(mfi.validbox())) {
-            acc_tags.push_back({acc.array(mfi), b});
+            for (int c = 0; c < 2; ++c) {
+                acc_zero_tags.push_back({amrex::Array4<amrex::Real>(acc.array(mfi), c), b, 0.0_rt});
+            }
         }
     }
-    const amrex::TagVector<detail::AccTag> acc_tv(acc_tags);
-    amrex::ParallelFor(acc_tv, [=] AMREX_GPU_DEVICE (int i, int j, int k, detail::AccTag const& g) noexcept
-    {
-        g.acc(i, j, k, 0) = 0.0_rt;
-        g.acc(i, j, k, 1) = 0.0_rt;
-    });
+    detail::SetBoxes(amrex::TagVector<amrex::Array4BoxValTag<amrex::Real>>(acc_zero_tags));
 
-    // What the search of each wall leaves to the extension of its planes, which runs in phases
+    // What the search of each wall leaves to the extension of its planes, which runs in phases: the
+    // arrays the planes read, which hold the views of plane_tv (moving them keeps their data)
     struct WallFill {
-        int dir = 0;
-        int sgn = 0;
-        int iwall = 0;
-        amrex::Vector<amrex::IArrayBox> near, near_scratch, fit_near, fit_ok, cand;
+        int dir;
+        int sgn;
+        amrex::Vector<amrex::IArrayBox> near, cand;
         amrex::Vector<amrex::FArrayBox> cand_plane;
-        amrex::Vector<detail::PlaneTag> plane_tags;
+        amrex::TagVector<detail::PlaneTag> plane_tv;
     };
-    std::vector<std::unique_ptr<WallFill>> fills;
+    std::vector<WallFill> fills;
 
     for (int dir = 0; dir < AMREX_SPACEDIM; ++dir) {
         for (int sgn = -1; sgn <= 1; sgn += 2) {
@@ -369,10 +358,6 @@ void FillWallGhostsImpl (amrex::MultiFab& a_F, amrex::Geometry const& geom, Wall
                 continue;
             }
             const int iwall = (sgn < 0) ? domain.smallEnd(dir) : domain.bigEnd(dir);
-            auto wf = std::make_unique<WallFill>();
-            wf->dir = dir;
-            wf->sgn = sgn;
-            wf->iwall = iwall;
             // The cells the fill of this wall may read: in the domain, or beyond this wall or a
             // periodic face. Beyond another face F holds data only in the ghost cells of some
             // boxes, which would make the fill depend on the box layout.
@@ -419,10 +404,8 @@ void FillWallGhostsImpl (amrex::MultiFab& a_F, amrex::Geometry const& geom, Wall
             }
             const auto nr = static_cast<int>(regions.size());
             auto const& w_ma = work.const_arrays();
-            auto& near = wf->near;
-            auto& near_scratch = wf->near_scratch;
-            near.resize(nr);
-            near_scratch.resize(nr);
+            amrex::Vector<amrex::IArrayBox> near(nr);
+            amrex::Vector<amrex::IArrayBox> near_scratch(nr);
             for (int n = 0; n < nr; ++n) {
                 near[n].resize(regions[n].scan, 1, amrex::The_Async_Arena());
                 near_scratch[n].resize(regions[n].scan, 1, amrex::The_Async_Arena());
@@ -464,20 +447,16 @@ void FillWallGhostsImpl (amrex::MultiFab& a_F, amrex::Geometry const& geom, Wall
             // only data inside (on a fine level, the layers past the ghost cells of F over a
             // coarse/fine boundary hold no data), and what each cell of the slab offers the search
             // with its plane, computed once for the overlapping searches
-            auto& fit_near = wf->fit_near;
-            auto& fit_ok = wf->fit_ok;
-            auto& cand = wf->cand;
-            auto& cand_plane = wf->cand_plane;
-            fit_near.resize(nr);
-            fit_ok.resize(nr);
-            cand.resize(nr);
-            cand_plane.resize(nr);
+            amrex::Vector<amrex::IArrayBox> fit_near(nr);
+            amrex::Vector<amrex::IArrayBox> fit_ok(nr);
+            amrex::Vector<amrex::IArrayBox> cand(nr);
+            amrex::Vector<amrex::FArrayBox> cand_plane(nr);
             // Each mask is one on the slab, and zero within its radius of a cell without data: the
             // cells the stencils of the slab read that lie in no box of data inside
             amrex::Vector<amrex::Array4BoxValTag<int>> ones;
             amrex::Vector<amrex::Array4BoxValTag<int>> zeros;
             amrex::Vector<detail::CandTag> cand_tags;
-            auto& plane_tags = wf->plane_tags;
+            amrex::Vector<detail::PlaneTag> plane_tags;
             for (int n = 0; n < nr; ++n) {
                 Regions const& r = regions[n];
                 fit_ok[n].resize(r.slab, 1, amrex::The_Async_Arena());
@@ -543,7 +522,8 @@ void FillWallGhostsImpl (amrex::MultiFab& a_F, amrex::Geometry const& geom, Wall
                 g.pl(i, j, k, 3) = alpha;
             });
 
-            fills.push_back(std::move(wf));
+            fills.push_back({dir, sgn, std::move(detail::filtered_in_scratch ? near_scratch : near), std::move(cand),
+                             std::move(cand_plane), amrex::TagVector<detail::PlaneTag>(plane_tags)});
         }
     }
 
@@ -562,11 +542,10 @@ void FillWallGhostsImpl (amrex::MultiFab& a_F, amrex::Geometry const& geom, Wall
     const amrex::TagVector<detail::FinalTag> final_tv(final_tags);
     for (int p = 1; p <= AMREX_SPACEDIM; ++p) {
         for (auto const& wf : fills) {
-            const int dir = wf->dir;
-            const int sgn = wf->sgn;
-            const int iwall = wf->iwall;
-            const amrex::TagVector<detail::PlaneTag> plane_tv(wf->plane_tags);
-            amrex::ParallelFor(plane_tv, [=] AMREX_GPU_DEVICE (int i, int j, int k, detail::PlaneTag const& g) noexcept
+            const int dir = wf.dir;
+            const int sgn = wf.sgn;
+            const int iwall = (sgn < 0) ? domain.smallEnd(dir) : domain.bigEnd(dir);
+            amrex::ParallelFor(wf.plane_tv, [=] AMREX_GPU_DEVICE (int i, int j, int k, detail::PlaneTag const& g) noexcept
             {
                 amrex::ignore_unused(k);
                 const amrex::IntVect iv_w(AMREX_D_DECL(i, j, k));
