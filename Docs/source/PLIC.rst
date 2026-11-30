@@ -60,9 +60,12 @@ the face, of the interface, and beyond the others a ghost cell takes the value o
 a shallow angle the extended plane would cross the ghost layers further from the contact line, where
 no reconstruction stencil of an interface cell reaches. A ghost value depends on cells further along
 the wall than one box holds, so ``FillWallGhosts`` works on a whole level, and its result does not
-depend on the box layout. Nor does it depend on the order of the faces: each reads no ghost cells of
-another, and a ghost cell beyond several (at an edge or a corner) takes the mean of their values,
-over those that extend a plane to it, which for a planar interface is the plane.
+depend on the box layout. Nor does it depend on the order of the faces. The ghost cells are filled in
+phases, by the number of faces they lie beyond: a ghost cell beyond several (at an edge or a corner)
+is filled from the ghost cells beyond all but one of them, each face extending its planes across
+itself only, and takes the mean over the faces that extend a plane to it. For a planar interface
+that is the plane, and for an interface uniform along a face (a 2D flow extruded through a 3D
+domain), the value of the ghost cell next to it, so that the interface stays uniform at the edges.
 
 Projection
 ----------
