@@ -185,38 +185,6 @@ namespace {
         }
     }
 
-#ifdef HYDRO_USE_PLIC
-    // The fluxes of the faces where u_flux differs from u_mac: edge state times u_flux. Decided face
-    // by face, so that the boxes and tiles sharing a face agree on its flux.
-    void CorrectiveFluxes (Box const& bx,
-                           Array<Array4<Real>, AMREX_SPACEDIM> const& flux,
-                           Array<Array4<Real>, AMREX_SPACEDIM> const& face,
-                           Array<Array4<Real const>, AMREX_SPACEDIM> const& mac,
-                           Array<Array4<Real const>, AMREX_SPACEDIM> const& corr,
-                           Geometry const& geom, bool fluxes_are_area_weighted)
-    {
-        for (int d = 0; d < AMREX_SPACEDIM; ++d) {
-            if (corr[d].dataPtr() == mac[d].dataPtr()) { continue; }
-            Real area = Real(1.);
-            if (fluxes_are_area_weighted) {
-                for (int t = 0; t < AMREX_SPACEDIM; ++t) {
-                    if (t != d) { area *= geom.CellSize(t); }
-                }
-            }
-            Array4<Real> const fl = flux[d];
-            Array4<Real const> const fc = face[d];
-            Array4<Real const> const um = mac[d];
-            Array4<Real const> const uf = corr[d];
-            amrex::ParallelFor(amrex::surroundingNodes(bx, d), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
-            {
-                if (uf(i,j,k) != um(i,j,k)) {
-                    fl(i,j,k) = fc(i,j,k) * uf(i,j,k) * area;
-                }
-            });
-        }
-    }
-#endif
-
 } // namespace
 
 #if defined(AMREX_USE_EB) && !defined(HYDRO_NO_EB)
@@ -487,6 +455,11 @@ HydroUtils::ComputeFluxesOnBoxFromState (Box const& bx, int ncomp, MFIter& mfi,
     EBCellFlagFab const& flagfab = ebfact.getMultiEBCellFlagFab()[mfi];
     Array4<EBCellFlag const> const& flag = flagfab.const_array();
 
+    // The flux volumes of PLIC are not cut by embedded boundaries, so a level with cut or covered
+    // cells is rejected as a whole, its covered boxes included, rather than only its cut boxes.
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(advection_type != "PLIC" || ebfact.isAllRegular(),
+                                     "PLIC is not available with EB");
+
     // If entire box is covered, don't do anything and return
     if (flagfab.getType(bx) == FabType::covered)
         return;
@@ -497,11 +470,6 @@ HydroUtils::ComputeFluxesOnBoxFromState (Box const& bx, int ncomp, MFIter& mfi,
 
     if (advection_type == "PLIC") {
 #ifdef HYDRO_USE_PLIC
-#if defined(AMREX_USE_EB) && !defined(HYDRO_NO_EB)
-        // The flux volumes are not cut by embedded boundaries, so a level with cut cells is
-        // rejected as a whole, rather than only its cut boxes.
-        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(ebfact.isAllRegular(), "PLIC is not available with EB");
-#endif
         // Also with knownFaceState, which does not reach the check in PLIC
         AMREX_ALWAYS_ASSERT_WITH_MESSAGE(geom.IsCartesian(), "PLIC requires Cartesian coordinates");
         // The volume fraction is one scalar, advected in conservative form. Its ghost cells
@@ -509,26 +477,38 @@ HydroUtils::ComputeFluxesOnBoxFromState (Box const& bx, int ncomp, MFIter& mfi,
         AMREX_ALWAYS_ASSERT_WITH_MESSAGE(ncomp == 1 && !is_velocity,
                                          "PLIC advects one volume fraction, not a velocity");
         AMREX_ALWAYS_ASSERT_WITH_MESSAGE(!bc_arr, "bc_arr is only supported with (EB)Godunov");
-        // Conservative (1), or the face array already holding the fluxes (-1, with
-        // knownFaceState). Convective (0) would be silently advected in conservative form, as
-        // ComputeConvectiveTerm adds nothing for "PLIC".
-        int h_iconserv = 0;
-        Gpu::dtoh_memcpy(&h_iconserv, iconserv, sizeof(int)); // iconserv is device memory
-        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(h_iconserv == 1 || (h_iconserv == -1 && knownFaceState),
-                                         "PLIC needs iconserv = 1, or -1 with knownFaceState");
+        // The check of iconserv and the Courant number of each box wait for the GPU, so that the
+        // boxes of the loop do not overlap: optimized GPU builds skip both, and rely on the caller
+        // checking each level once with PLIC::CheckCourantNumber before its MFIter loop.
+#if defined(AMREX_DEBUG) || !defined(AMREX_USE_GPU)
+        constexpr bool check_courant = true;
+#else
+        constexpr bool check_courant = false;
+#endif
+        if (check_courant) {
+            // Conservative (1), or the face array already holding the fluxes (-1, with
+            // knownFaceState). Convective (0) would be silently advected in conservative form, as
+            // ComputeConvectiveTerm adds nothing for "PLIC".
+            int h_iconserv = 0;
+            Gpu::dtoh_memcpy(&h_iconserv, iconserv, sizeof(int));
+            AMREX_ALWAYS_ASSERT_WITH_MESSAGE(h_iconserv == 1 || (h_iconserv == -1 && knownFaceState),
+                                             "PLIC needs iconserv = 1, or -1 with knownFaceState");
+        }
         if (!knownFaceState) {
             PLIC::ComputeEdgeStateAndFluxes(bx,
                                             AMREX_D_DECL(flux_x,flux_y,flux_z),
                                             AMREX_D_DECL(face_x,face_y,face_z),
                                             q,
                                             AMREX_D_DECL(u_mac,v_mac,w_mac),
-                                            geom, l_dt, "myc_height", fluxes_are_area_weighted);
+                                            geom, l_dt, "myc_height", fluxes_are_area_weighted,
+                                            check_courant);
             // Where shear folds a flux volume the edge state is held to [0,1], and edge state * u
             // is not the liquid that crosses the face: keep PLIC's geometric fluxes on the faces
             // where u_flux is u_mac.
-            CorrectiveFluxes(bx, {AMREX_D_DECL(flux_x,flux_y,flux_z)}, {AMREX_D_DECL(face_x,face_y,face_z)},
-                             {AMREX_D_DECL(u_mac,v_mac,w_mac)}, {AMREX_D_DECL(u_flux,v_flux,w_flux)},
-                             geom, fluxes_are_area_weighted);
+            PLIC::CorrectiveFluxes(bx, AMREX_D_DECL(flux_x,flux_y,flux_z),
+                                   AMREX_D_DECL(face_x,face_y,face_z), q,
+                                   AMREX_D_DECL(u_mac,v_mac,w_mac), AMREX_D_DECL(u_flux,v_flux,w_flux),
+                                   geom, fluxes_are_area_weighted);
             return;
         }
 #else

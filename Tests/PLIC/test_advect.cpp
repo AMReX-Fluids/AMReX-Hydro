@@ -369,18 +369,28 @@ public:
             auto const& b_ref = fc_ref[d].const_arrays();
             const Real diff = ParReduce(TypeList<ReduceOpMax>{}, TypeList<Real>{}, fl[d], IntVect(0),
                                         [=] AMREX_GPU_DEVICE (int n, int i, int j, int k) noexcept -> GpuTuple<Real> {
-                return {nan_as_max(max(std::abs(a[n](i, j, k) - a_ref[n](i, j, k)),
-                                       std::abs(b[n](i, j, k) - b_ref[n](i, j, k))))};
+                // Each difference through nan_as_max on its own: max(x, NaN) is x
+                return {max(nan_as_max(std::abs(a[n](i, j, k) - a_ref[n](i, j, k))),
+                            nan_as_max(std::abs(b[n](i, j, k) - b_ref[n](i, j, k))))};
             });
             m_hydroutils_diff = max(m_hydroutils_diff, diff);
         }
     }
 
-    // The fluxes expected with u_flux: the geometric ones where it is u_mac, else edge state * u_flux
+    // The fluxes expected with u_flux: the geometric ones where it is u_mac, else edge state * u_flux,
+    // with the edge state of u_mac where u_mac has the sign of u_flux, and the upwind F of u_flux where
+    // u_mac is zero or of the other sign
     void ExpectedFluxes (Faces& expected, Faces const& geometric, Faces const& fc, Faces const& umac,
-                         Faces const& uflux)
+                         Faces const& uflux, int lev, bool area_weighted)
     {
+        auto const& F = m_F[lev].const_arrays();
         for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+            Real area = 1.0_rt;
+            if (area_weighted) {
+                for (int t = 0; t < AMREX_SPACEDIM; ++t) {
+                    if (t != d) { area *= Geom(lev).CellSize(t); }
+                }
+            }
             auto const& ex = expected[d].arrays();
             auto const& ge = geometric[d].const_arrays();
             auto const& ed = fc[d].const_arrays();
@@ -388,33 +398,55 @@ public:
             auto const& uf = uflux[d].const_arrays();
             ParallelFor(expected[d], [=] AMREX_GPU_DEVICE (int n, int i, int j, int k) noexcept
             {
-                ex[n](i, j, k) = (uf[n](i, j, k) == um[n](i, j, k)) ? ge[n](i, j, k)
-                                                                    : ed[n](i, j, k) * uf[n](i, j, k);
+                const Real u = uf[n](i, j, k);
+                if (u == um[n](i, j, k)) {
+                    ex[n](i, j, k) = ge[n](i, j, k);
+                } else if (um[n](i, j, k) * u > 0.0_rt) {
+                    ex[n](i, j, k) = ed[n](i, j, k) * u * area;
+                } else {
+                    IntVect iv(AMREX_D_DECL(i, j, k));
+                    if (u >= 0.0_rt) { iv[d] -= 1; }
+                    ex[n](i, j, k) = Clamp(F[n](iv), 0.0_rt, 1.0_rt) * u * area;
+                }
             });
         }
-        Gpu::streamSynchronize();
     }
 
-    // Halve the face velocities in the upper half of the domain in x
-    void HalveUpperX (Faces& u, int lev)
+    // A corrective velocity with a different case in each quarter of the domain in x, so that the
+    // boxes span several: half of u_mac (of the sign of u_mac), u_mac itself (the geometric fluxes),
+    // u_mac reversed (the upwind F of u_flux), and u_mac shifted (non-zero where u_mac is zero, and of
+    // the other sign where u_mac is small)
+    void CorrectiveVelocity (Faces& u, int lev)
     {
-        const int mid = (Geom(lev).Domain().smallEnd(0) + Geom(lev).Domain().bigEnd(0) + 1) / 2;
+        const Box& domain = Geom(lev).Domain();
+        const int lo = domain.smallEnd(0);
+        const int n = domain.length(0);
         for (int d = 0; d < AMREX_SPACEDIM; ++d) {
             auto const& ua = u[d].arrays();
-            ParallelFor(u[d], u[d].nGrowVect(), [=] AMREX_GPU_DEVICE (int n, int i, int j, int k) noexcept
+            ParallelFor(u[d], u[d].nGrowVect(), [=] AMREX_GPU_DEVICE (int b, int i, int j, int k) noexcept
             {
-                if (i >= mid) { ua[n](i, j, k) *= 0.5_rt; }
+                const int quarter = Clamp((i - lo) * 4 / n, 0, 3);
+                Real& v = ua[b](i, j, k);
+                if (quarter == 0) {
+                    v *= 0.5_rt;
+                } else if (quarter == 2) {
+                    v = -v;
+                } else if (quarter == 3) {
+                    v += 0.1_rt;
+                }
             });
         }
-        Gpu::streamSynchronize();
     }
 
     // Through HydroUtils, the fluxes and edge states of one step on one level, on this rank, to the bit:
-    //  - the step itself (u_flux the same Array4s as u_mac), a copy of u_mac as u_flux, and both with
-    //    area-weighted fluxes: those of PLIC::ComputeEdgeStateAndFluxes;
-    //  - a corrective u_flux, on every face or on some: PLIC's edge states times u_flux where it differs;
+    //  - the step itself (u_flux the same Array4s as u_mac), with area-weighted fluxes, and a copy of
+    //    u_mac as u_flux: those of PLIC::ComputeEdgeStateAndFluxes;
+    //  - a corrective u_flux (see CorrectiveVelocity), without and with area weighting: where it
+    //    differs, PLIC's edge states times u_flux, or the upwind F of u_flux times u_flux where u_mac is
+    //    zero or of the other sign;
     //  - knownFaceState with iconserv = 1: the given edge states, times u_mac;
     //  - knownFaceState with iconserv = -1: the face arrays (PLIC's fluxes), copied.
+    // In all, 6 computations of the PLIC fluxes, besides those of the step.
     void CompareWithPLIC (Faces const& flux, Faces const& face, Faces const& umac, int lev, Real dt)
     {
         // On the faces of the boxes, or as a copy of src, with its ghost faces
@@ -422,8 +454,8 @@ public:
             for (int d = 0; d < AMREX_SPACEDIM; ++d) {
                 MultiFab const& like = src ? (*src)[d] : flux[d];
                 mf[d].define(like.boxArray(), like.DistributionMap(), 1, like.nGrow());
-                if (src) { MultiFab::Copy(mf[d], (*src)[d], 0, 0, 1, like.nGrow()); }
             }
+            if (src) { LocalCopy(mf, *src, 0, 0, 1, (*src)[0].nGrowVect()); }
         };
         // PLIC's own, without and with area weighting
         Faces flux_ref, face_ref, flux_ref_aw, face_ref_aw;
@@ -434,43 +466,34 @@ public:
         // The step itself
         CompareFluxes(flux, face, flux_ref, face_ref);
 
-        // A copy of u_mac, without and with area weighting
-        Faces umac_copy, fl, fc;
-        define(umac_copy, &umac);
+        // Through HydroUtils into fl and fc, which start as NaN so that a flux or an edge state that is
+        // not written shows (with knownFaceState, fc holds the given face arrays and is kept)
+        Faces fl, fc;
         define(fl);
         define(fc);
-        // So that a flux or an edge state that is not written shows
-        const auto reset = [] (Faces& mf) {
-            for (auto& m : mf) { m.setVal(std::numeric_limits<Real>::quiet_NaN()); }
+        const auto run = [&] (Faces const& uflux, bool known, int const* iconserv, bool aw) {
+            setVal(fl, std::numeric_limits<Real>::quiet_NaN());
+            if (!known) { setVal(fc, std::numeric_limits<Real>::quiet_NaN()); }
+            HydroUtilsFluxes(lev, fl, fc, umac, &uflux, known, iconserv, dt, aw);
         };
-        reset(fl);
-        reset(fc);
-        HydroUtilsFluxes(lev, fl, fc, umac, &umac_copy, false, m_iconserv_d.dataPtr(), dt, false);
-        CompareFluxes(fl, fc, flux_ref, face_ref);
-        reset(fl);
-        reset(fc);
-        HydroUtilsFluxes(lev, fl, fc, umac, &umac_copy, false, m_iconserv_d.dataPtr(), dt, true);
-        CompareFluxes(fl, fc, flux_ref_aw, face_ref_aw);
-        reset(fl);
-        reset(fc);
-        HydroUtilsFluxes(lev, fl, fc, umac, &umac, false, m_iconserv_d.dataPtr(), dt, true);
-        CompareFluxes(fl, fc, flux_ref_aw, face_ref_aw);
 
-        // A corrective u_flux on every face, then on part of the level (and of some boxes) only
-        Faces ucorr, flux_corr;
+        // u_flux the u_mac arrays, with area weighting; a copy of u_mac
+        run(umac, false, m_iconserv_d.dataPtr(), true);
+        CompareFluxes(fl, fc, flux_ref_aw, face_ref_aw);
+        Faces ucorr;
         define(ucorr, &umac);
+        run(ucorr, false, m_iconserv_d.dataPtr(), false);
+        CompareFluxes(fl, fc, flux_ref, face_ref);
+
+        // A corrective u_flux, without and with area weighting
+        CorrectiveVelocity(ucorr, lev);
+        Faces flux_corr;
         define(flux_corr);
-        for (auto& u : ucorr) { u.mult(0.5_rt, u.nGrow()); }
-        for (const bool partial : {false, true}) {
-            if (partial) {
-                define(ucorr, &umac);
-                HalveUpperX(ucorr, lev);
-            }
-            ExpectedFluxes(flux_corr, flux_ref, face_ref, umac, ucorr);
-            reset(fl);
-            reset(fc);
-            HydroUtilsFluxes(lev, fl, fc, umac, &ucorr, false, m_iconserv_d.dataPtr(), dt, false);
-            CompareFluxes(fl, fc, flux_corr, face_ref);
+        for (const bool aw : {false, true}) {
+            ExpectedFluxes(flux_corr, aw ? flux_ref_aw : flux_ref, aw ? face_ref_aw : face_ref, umac, ucorr,
+                           lev, aw);
+            run(ucorr, false, m_iconserv_d.dataPtr(), aw);
+            CompareFluxes(fl, fc, flux_corr, aw ? face_ref_aw : face_ref);
         }
 
         // knownFaceState: the edge states (iconserv = 1) or the fluxes (iconserv = -1)
@@ -480,13 +503,11 @@ public:
             MultiFab::Multiply(flux_known[d], umac[d], 0, 0, 1, 0);
         }
         define(fc, &face_ref);
-        reset(fl);
-        HydroUtilsFluxes(lev, fl, fc, umac, &umac, true, m_iconserv_d.dataPtr(), dt, false);
+        run(umac, true, m_iconserv_d.dataPtr(), false);
         CompareFluxes(fl, fc, flux_known, face_ref);
         const Gpu::DeviceScalar<int> iconserv_flux{-1};
         define(fc, &flux_ref);
-        reset(fl);
-        HydroUtilsFluxes(lev, fl, fc, umac, &umac, true, iconserv_flux.dataPtr(), dt, false);
+        run(umac, true, iconserv_flux.dataPtr(), false);
         CompareFluxes(fl, fc, flux_ref, flux_ref);
     }
 
@@ -669,7 +690,7 @@ private:
     Vector<BCRec> m_bcrec;
     Gpu::DeviceScalar<int> m_iconserv_d{1};
     bool m_use_hydroutils = false;
-    // Steps between the comparisons with PLIC, each about 7 times the fluxes of a step. Not a multiple
+    // Steps between the comparisons with PLIC, each about 6 times the fluxes of a step. Not a multiple
     // of regrid_int, to compare right after a regrid and between two
     int m_hydroutils_int = 10;
     int m_regrid_int = 4;

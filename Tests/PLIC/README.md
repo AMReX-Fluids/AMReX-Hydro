@@ -14,10 +14,10 @@ mpirun -np 4 ./main2d.gnu.MPI.ex inputs.2d.vortex
 | Input                   | Case                                                            |
 |-------------------------|-----------------------------------------------------------------|
 | `inputs.kernels`        | Plane geometry, normals, plane fit, wall ghost cells, face density |
-| `inputs.2d.vortex`      | Circle in the time-reversed single vortex, 3 levels             |
+| `inputs.2d.vortex`      | Circle in the time-reversed single vortex, 3 levels, through `HydroUtils` |
 | `inputs.2d.zalesak`     | Zalesak's slotted disk, one revolution, 3 levels                |
 | `inputs.2d.wall_vortex` | Circle cut by a wall, in the same flow, through `HydroUtils`     |
-| `inputs.3d.deform`      | Sphere in LeVeque's deformation field, 3 levels                 |
+| `inputs.3d.deform`      | Sphere in LeVeque's deformation field, 3 levels, through `HydroUtils` |
 
 The advection cases return to their initial shape at `t = prob.period`, so the shape error is the L1
 difference from the initial volume fraction. `plic.reconstruction` selects the reconstruction

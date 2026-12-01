@@ -120,6 +120,40 @@ void ComputeEdgeStateAndFluxes (amrex::Box const& bx,
                                 bool check_courant = true);
 
 /**
+ * \brief Overwrite the fluxes from ComputeEdgeStateAndFluxes on the faces where a corrective velocity
+ *        u_flux differs from umac (bit for bit), as in a multilevel synchronization: the edge state
+ *        times u_flux there. The edge states are upwinded by umac: where umac is zero or of the other
+ *        sign, the flux takes instead the F of the upwind cell of u_flux, held to [0,1], so that it
+ *        never draws on the downwind cell. The edge states are not changed. Decided face by face, so
+ *        that the boxes sharing a face agree on its flux; a direction whose u_flux is the umac array
+ *        itself is skipped.
+ *
+ * \param flux_x  fluxes on the x faces of bx, from ComputeEdgeStateAndFluxes (likewise y, z)
+ * \param face_x  edge states on the x faces of bx, from ComputeEdgeStateAndFluxes (likewise y, z)
+ * \param F       volume fraction at t^n, with one filled ghost cell
+ * \param umac    the face velocity the fluxes were computed with (likewise vmac, wmac)
+ * \param uflux   the corrective face velocity (likewise vflux, wflux)
+ * \param geom    geometry of the level
+ * \param fluxes_are_area_weighted  as passed to ComputeEdgeStateAndFluxes
+ */
+void CorrectiveFluxes (amrex::Box const& bx,
+                       AMREX_D_DECL(amrex::Array4<amrex::Real> const& flux_x,
+                                    amrex::Array4<amrex::Real> const& flux_y,
+                                    amrex::Array4<amrex::Real> const& flux_z),
+                       AMREX_D_DECL(amrex::Array4<amrex::Real const> const& face_x,
+                                    amrex::Array4<amrex::Real const> const& face_y,
+                                    amrex::Array4<amrex::Real const> const& face_z),
+                       amrex::Array4<amrex::Real const> const& F,
+                       AMREX_D_DECL(amrex::Array4<amrex::Real const> const& umac,
+                                    amrex::Array4<amrex::Real const> const& vmac,
+                                    amrex::Array4<amrex::Real const> const& wmac),
+                       AMREX_D_DECL(amrex::Array4<amrex::Real const> const& uflux,
+                                    amrex::Array4<amrex::Real const> const& vflux,
+                                    amrex::Array4<amrex::Real const> const& wflux),
+                       amrex::Geometry const& geom,
+                       bool fluxes_are_area_weighted = false);
+
+/**
  * \brief Abort unless the face Courant number, |u| dt/dx, is below 1 on every face that
  *        ComputeEdgeStateAndFluxes reads for the boxes of the level: their faces and one ghost face
  *        beyond them. One wait for the GPU and one reduction over the ranks, for a solver that then
