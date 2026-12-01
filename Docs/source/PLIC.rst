@@ -154,7 +154,10 @@ and ``is_velocity = false``. It uses the ``myc_height`` reconstruction:
   face get the same flux. A solver that calls PLIC directly gets the same fluxes from
   ``PLIC::CorrectiveFluxes``;
 - with ``knownFaceState``, the face arrays are the edge states (``iconserv = 1``) or the fluxes
-  (``iconserv = -1``). Any other ``iconserv`` aborts.
+  (``iconserv = -1``, copied). Any other ``iconserv`` aborts. With edge states, the fluxes get the
+  same correction as above where ``u_flux`` differs from ``u_mac``, so pass the ``u_mac`` that
+  they were computed with. Unlike the other schemes, a corrective ``u_flux`` then needs ``u_mac``
+  and :math:`F` with one filled ghost cell, whatever ``iconserv``.
 
 :math:`F` needs ``PLIC::nGrowF("myc_height")`` ghost cells, filled by ``PLIC::FillWallGhosts``,
 which carry the boundary conditions in place of the ``BCRec`` arguments; ``qnph``, ``divu``, the

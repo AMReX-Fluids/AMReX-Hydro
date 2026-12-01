@@ -184,7 +184,6 @@ namespace {
             }
         }
     }
-
 } // namespace
 
 #if defined(AMREX_USE_EB) && !defined(HYDRO_NO_EB)
@@ -502,15 +501,23 @@ HydroUtils::ComputeFluxesOnBoxFromState (Box const& bx, int ncomp, MFIter& mfi,
                                             AMREX_D_DECL(u_mac,v_mac,w_mac),
                                             geom, l_dt, "myc_height", fluxes_are_area_weighted,
                                             check_courant);
-            // Where shear folds a flux volume the edge state is held to [0,1], and edge state * u
-            // is not the liquid that crosses the face: keep PLIC's geometric fluxes on the faces
-            // where u_flux is u_mac.
-            PLIC::CorrectiveFluxes(bx, AMREX_D_DECL(flux_x,flux_y,flux_z),
-                                   AMREX_D_DECL(face_x,face_y,face_z), q,
-                                   AMREX_D_DECL(u_mac,v_mac,w_mac), AMREX_D_DECL(u_flux,v_flux,w_flux),
-                                   geom, fluxes_are_area_weighted);
-            return;
+        } else {
+            // The given edge states times u_flux, or the given fluxes (iconserv = -1)
+            HydroUtils::ComputeFluxes(bx,
+                                      AMREX_D_DECL(flux_x,flux_y,flux_z),
+                                      AMREX_D_DECL(u_flux,v_flux,w_flux),
+                                      AMREX_D_DECL(face_x,face_y,face_z),
+                                      geom, ncomp, fluxes_are_area_weighted,
+                                      iconserv);
         }
+        // On the faces where a corrective u_flux differs from u_mac: see PLIC::CorrectiveFluxes.
+        // Elsewhere PLIC's geometric fluxes are kept, as edge state * u is not the liquid that
+        // crosses a face where shear folds the flux volume.
+        PLIC::CorrectiveFluxes(bx, AMREX_D_DECL(flux_x,flux_y,flux_z),
+                               AMREX_D_DECL(face_x,face_y,face_z), q,
+                               AMREX_D_DECL(u_mac,v_mac,w_mac), AMREX_D_DECL(u_flux,v_flux,w_flux),
+                               geom, fluxes_are_area_weighted, iconserv);
+        return;
 #else
         Abort("advection_type PLIC needs AMReX-Hydro built with PLIC (with GNUmake, add the PLIC "
               "directory to the build)");

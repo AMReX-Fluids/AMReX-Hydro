@@ -444,8 +444,10 @@ public:
     //  - a corrective u_flux (see CorrectiveVelocity), without and with area weighting: where it
     //    differs, PLIC's edge states times u_flux, or the upwind F of u_flux times u_flux where u_mac is
     //    zero or of the other sign;
-    //  - knownFaceState with iconserv = 1: the given edge states, times u_mac;
-    //  - knownFaceState with iconserv = -1: the face arrays (PLIC's fluxes), copied.
+    //  - knownFaceState with iconserv = 1: the given edge states, times u_mac, and with the corrective
+    //    u_flux the same correction as without knownFaceState;
+    //  - knownFaceState with iconserv = -1: the face arrays (PLIC's fluxes), copied, with u_mac and
+    //    with the corrective u_flux, which is not read.
     // In all, 6 computations of the PLIC fluxes, besides those of the step.
     void CompareWithPLIC (Faces const& flux, Faces const& face, Faces const& umac, int lev, Real dt)
     {
@@ -505,10 +507,15 @@ public:
         define(fc, &face_ref);
         run(umac, true, m_iconserv_d.dataPtr(), false);
         CompareFluxes(fl, fc, flux_known, face_ref);
+        ExpectedFluxes(flux_corr, flux_known, face_ref, umac, ucorr, lev, false);
+        run(ucorr, true, m_iconserv_d.dataPtr(), false);
+        CompareFluxes(fl, fc, flux_corr, face_ref);
         const Gpu::DeviceScalar<int> iconserv_flux{-1};
         define(fc, &flux_ref);
-        run(umac, true, iconserv_flux.dataPtr(), false);
-        CompareFluxes(fl, fc, flux_ref, flux_ref);
+        for (Faces const* uflux : {&umac, static_cast<Faces const*>(&ucorr)}) {
+            run(*uflux, true, iconserv_flux.dataPtr(), false);
+            CompareFluxes(fl, fc, flux_ref, flux_ref);
+        }
     }
 
     // The edge states of one step on one level, on this rank: on every face with a flow, the liquid

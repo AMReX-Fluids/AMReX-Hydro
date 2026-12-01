@@ -287,7 +287,8 @@ CorrectiveFluxes (amrex::Box const& bx,
                                amrex::Array4<amrex::Real const> const& vflux,
                                amrex::Array4<amrex::Real const> const& wflux),
                   amrex::Geometry const& geom,
-                  bool fluxes_are_area_weighted)
+                  bool fluxes_are_area_weighted,
+                  int const* iconserv)
 {
     BL_PROFILE("PLIC::CorrectiveFluxes()");
     const amrex::Array<amrex::Array4<amrex::Real>, AMREX_SPACEDIM> flux{AMREX_D_DECL(flux_x, flux_y, flux_z)};
@@ -297,13 +298,25 @@ CorrectiveFluxes (amrex::Box const& bx,
     for (int d = 0; d < AMREX_SPACEDIM; ++d) {
         // The same arrays: every face keeps its geometric flux
         if (corr[d].dataPtr() == vel[d].dataPtr()) { continue; }
+        // Checked here, not only in ComputeEdgeStateAndFluxes: with knownFaceState HydroUtils calls
+        // this alone, where the other schemes read neither F nor umac. An empty Array4 fails too.
+        const amrex::Box faces = amrex::surroundingNodes(bx, d);
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(detail::FaceBox(flux[d], d).contains(faces) &&
+                                         detail::FaceBox(face[d], d).contains(faces) &&
+                                         detail::FaceBox(vel[d], d).contains(faces) &&
+                                         detail::FaceBox(corr[d], d).contains(faces),
+                                         "PLIC: CorrectiveFluxes needs the fluxes, edge states, umac and u_flux on the faces of bx");
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(amrex::Box(F).contains(amrex::grow(bx, d, 1)),
+                                         "PLIC: CorrectiveFluxes needs F with one filled ghost cell");
         const amrex::Real area = detail::FaceArea(geom, d, fluxes_are_area_weighted);
         amrex::Array4<amrex::Real> const fl = flux[d];
         amrex::Array4<amrex::Real const> const fc = face[d];
         amrex::Array4<amrex::Real const> const um = vel[d];
         amrex::Array4<amrex::Real const> const uf = corr[d];
-        amrex::ParallelFor(amrex::surroundingNodes(bx, d), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+        amrex::ParallelFor(faces, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
         {
+            // Read on the device, so that the boxes of an MFIter loop do not wait for the GPU
+            if (iconserv && iconserv[0] == -1) { return; }
             const amrex::Real u = uf(i, j, k);
             if (u != um(i, j, k)) {
                 const amrex::Real fe = (um(i, j, k) * u > 0.0_rt)

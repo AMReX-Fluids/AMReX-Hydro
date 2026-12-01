@@ -128,13 +128,17 @@ void ComputeEdgeStateAndFluxes (amrex::Box const& bx,
  *        that the boxes sharing a face agree on its flux; a direction whose u_flux is the umac array
  *        itself is skipped.
  *
- * \param flux_x  fluxes on the x faces of bx, from ComputeEdgeStateAndFluxes (likewise y, z)
- * \param face_x  edge states on the x faces of bx, from ComputeEdgeStateAndFluxes (likewise y, z)
+ * \param flux_x  fluxes on the x faces of bx, from ComputeEdgeStateAndFluxes, or the edge states
+ *                times umac (likewise y, z)
+ * \param face_x  edge states on the x faces of bx, upwinded by umac, as from ComputeEdgeStateAndFluxes
+ *                (likewise y, z)
  * \param F       volume fraction at t^n, with one filled ghost cell
  * \param umac    the face velocity the fluxes were computed with (likewise vmac, wmac)
  * \param uflux   the corrective face velocity (likewise vflux, wflux)
  * \param geom    geometry of the level
  * \param fluxes_are_area_weighted  as passed to ComputeEdgeStateAndFluxes
+ * \param iconserv  optional, on the device: where iconserv[0] is -1 (HydroUtils with
+ *                  knownFaceState) the fluxes are given and are kept
  */
 void CorrectiveFluxes (amrex::Box const& bx,
                        AMREX_D_DECL(amrex::Array4<amrex::Real> const& flux_x,
@@ -151,7 +155,8 @@ void CorrectiveFluxes (amrex::Box const& bx,
                                     amrex::Array4<amrex::Real const> const& vflux,
                                     amrex::Array4<amrex::Real const> const& wflux),
                        amrex::Geometry const& geom,
-                       bool fluxes_are_area_weighted = false);
+                       bool fluxes_are_area_weighted = false,
+                       int const* iconserv = nullptr);
 
 /**
  * \brief Abort unless the face Courant number, |u| dt/dx, is below 1 on every face that
