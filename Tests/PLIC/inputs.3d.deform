@@ -23,6 +23,9 @@ prob.period = 3.0
 amr.fixed_dt  = 0.001953125
 amr.stop_time = 3.0
 
+# Advect through HydroUtils, and compare with PLIC::ComputeEdgeStateAndFluxes
+test.use_hydroutils    = 1
+
 test.max_volume_change = 1.0e-13
 test.max_f_excursion   = 1.0e-9
 

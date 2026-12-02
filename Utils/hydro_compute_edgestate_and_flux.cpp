@@ -5,6 +5,9 @@
 #include <hydro_godunov.H>
 #include <hydro_bds.H>
 #include <hydro_mol.H>
+#ifdef HYDRO_USE_PLIC
+#include <hydro_plic.H>
+#endif
 #include <hydro_utils.H>
 
 #if defined(AMREX_USE_EB) && !defined(HYDRO_NO_EB)
@@ -126,7 +129,7 @@ namespace {
             }
             else
             {
-                Abort("Unknown advection_type: "+advection_type+" (expected Godunov, MOL or BDS)");
+                Abort("Unknown advection_type: "+advection_type+" (expected Godunov, MOL, BDS or PLIC)");
             }
         }
         else
@@ -177,7 +180,7 @@ namespace {
             }
             else
             {
-                Abort("Unknown advection_type: "+advection_type+" (expected Godunov, MOL or BDS)");
+                Abort("Unknown advection_type: "+advection_type+" (expected Godunov, MOL, BDS or PLIC)");
             }
         }
     }
@@ -451,6 +454,11 @@ HydroUtils::ComputeFluxesOnBoxFromState (Box const& bx, int ncomp, MFIter& mfi,
     EBCellFlagFab const& flagfab = ebfact.getMultiEBCellFlagFab()[mfi];
     Array4<EBCellFlag const> const& flag = flagfab.const_array();
 
+    // The flux volumes of PLIC are not cut by embedded boundaries, so a level with cut or covered
+    // cells is rejected as a whole, its covered boxes included, rather than only its cut boxes.
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(advection_type != "PLIC" || ebfact.isAllRegular(),
+                                     "PLIC is not available with EB");
+
     // If entire box is covered, don't do anything and return
     if (flagfab.getType(bx) == FabType::covered)
         return;
@@ -458,6 +466,63 @@ HydroUtils::ComputeFluxesOnBoxFromState (Box const& bx, int ncomp, MFIter& mfi,
     //FIXME? -- Godunov needs to check on grow 3, but MOL only needs 2
     bool regular = (flagfab.getType(amrex::grow(bx,3)) == FabType::regular);
 #endif
+
+    if (advection_type == "PLIC") {
+#ifdef HYDRO_USE_PLIC
+        // Also with knownFaceState, which does not reach the check in PLIC
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(geom.IsCartesian(), "PLIC requires Cartesian coordinates");
+        // The volume fraction is one scalar, advected in conservative form. Its ghost cells
+        // carry the boundary conditions (PLIC::FillWallGhosts), so the BCRecs are not read.
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(ncomp == 1 && !is_velocity,
+                                         "PLIC advects one volume fraction, not a velocity");
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(!bc_arr, "bc_arr is only supported with (EB)Godunov");
+        // The check of iconserv and the Courant number of each box wait for the GPU, so that the
+        // boxes of the loop do not overlap: optimized GPU builds skip both, and rely on the caller
+        // checking each level once with PLIC::CheckCourantNumber before its MFIter loop.
+#if defined(AMREX_DEBUG) || !defined(AMREX_USE_GPU)
+        constexpr bool check_courant = true;
+#else
+        constexpr bool check_courant = false;
+#endif
+        if (check_courant) {
+            // Conservative (1), or the face array already holding the fluxes (-1, with
+            // knownFaceState). Convective (0) would be silently advected in conservative form, as
+            // ComputeConvectiveTerm adds nothing for "PLIC".
+            int h_iconserv = 0;
+            Gpu::dtoh_memcpy(&h_iconserv, iconserv, sizeof(int));
+            AMREX_ALWAYS_ASSERT_WITH_MESSAGE(h_iconserv == 1 || (h_iconserv == -1 && knownFaceState),
+                                             "PLIC needs iconserv = 1, or -1 with knownFaceState");
+        }
+        if (!knownFaceState) {
+            PLIC::ComputeEdgeStateAndFluxes(bx,
+                                            AMREX_D_DECL(flux_x,flux_y,flux_z),
+                                            AMREX_D_DECL(face_x,face_y,face_z),
+                                            q,
+                                            AMREX_D_DECL(u_mac,v_mac,w_mac),
+                                            geom, l_dt, "myc_height", fluxes_are_area_weighted,
+                                            check_courant);
+        } else {
+            // The given edge states times u_flux, or the given fluxes (iconserv = -1)
+            HydroUtils::ComputeFluxes(bx,
+                                      AMREX_D_DECL(flux_x,flux_y,flux_z),
+                                      AMREX_D_DECL(u_flux,v_flux,w_flux),
+                                      AMREX_D_DECL(face_x,face_y,face_z),
+                                      geom, ncomp, fluxes_are_area_weighted,
+                                      iconserv);
+        }
+        // On the faces where a corrective u_flux differs from u_mac: see PLIC::CorrectiveFluxes.
+        // Elsewhere PLIC's geometric fluxes are kept, as edge state * u is not the liquid that
+        // crosses a face where shear folds the flux volume.
+        PLIC::CorrectiveFluxes(bx, AMREX_D_DECL(flux_x,flux_y,flux_z),
+                               AMREX_D_DECL(face_x,face_y,face_z), q,
+                               AMREX_D_DECL(u_mac,v_mac,w_mac), AMREX_D_DECL(u_flux,v_flux,w_flux),
+                               geom, fluxes_are_area_weighted, iconserv);
+        return;
+#else
+        Abort("advection_type PLIC needs AMReX-Hydro built with PLIC (with GNUmake, add the PLIC "
+              "directory to the build)");
+#endif
+    }
 
     // Compute edge state if needed
     if (!knownFaceState) {

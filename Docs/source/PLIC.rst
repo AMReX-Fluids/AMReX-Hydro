@@ -15,7 +15,8 @@ Like Godunov, MOL and BDS, the library provides spatial operators and leaves the
 :math:`F`, its ghost cells and the synchronization of the levels to the solver. It requires
 Cartesian coordinates and does not support embedded boundaries; ``PLIC::CheckMesh`` aborts on
 either. The reconstruction is selected by name, as ``advection_type`` is in
-``HydroUtils::ComputeFluxesOnBoxFromState``.
+``HydroUtils::ComputeFluxesOnBoxFromState``, which also advects :math:`F` with
+``advection_type = "PLIC"``.
 
 What the solver provides
 ------------------------
@@ -124,15 +125,64 @@ The face velocities must be at :math:`t^{n+1/2}`, discretely divergence-free and
 shared by boxes (as after a MAC projection), with one filled ghost layer, and the face Courant number
 below 1. That is checked in every build, box by box. The check waits for the GPU, so that the boxes
 of the loop do not overlap: on GPUs, check the level once with ``PLIC::CheckCourantNumber`` before
-the loop and pass ``check_courant = false``. No ghost face beyond a domain face that is not periodic is read, whatever its boundary
-condition (an inflow profile in those ghost faces is not seen): the faces on the domain boundary stand
-in for them.
+the loop and pass ``check_courant = false``. No ghost face beyond a domain face that is not periodic
+is read, whatever its boundary condition (an inflow profile in those ghost faces is not seen): the
+faces on the domain boundary stand in for them.
 
 .. note::
 
    Keep the interface on the finest level, by tagging the cells for which ``PLIC::interface_band``
    holds: flux volumes do not tile across coarse/fine boundaries, which must stay in pure cells. With
    subcycling, the reflux corrections then fall in pure cells too.
+
+Through ``HydroUtils``
+~~~~~~~~~~~~~~~~~~~~~~
+
+A solver that advects its scalars with ``HydroUtils::ComputeFluxesOnBoxFromState`` can advect
+:math:`F` with the same call and ``advection_type = "PLIC"``, with ``ncomp = 1``, ``iconserv = 1``
+and ``is_velocity = false``. It uses the ``myc_height`` reconstruction:
+
+- on the faces where ``u_flux`` equals ``u_mac`` bit for bit (every face, with the overloads without
+  ``u_flux``),
+  it gives the edge states and the geometric fluxes of ``PLIC::ComputeEdgeStateAndFluxes``, to the
+  bit;
+- on the faces where a corrective ``u_flux`` differs, even by round-off, the fluxes are PLIC's edge states times
+  ``u_flux``. PLIC's edge states are upwinded by ``u_mac``: where ``u_mac`` is zero or of the other
+  sign, the flux takes instead the :math:`F` of the upwind cell of ``u_flux``, held to [0,1], so that
+  it never draws on the downwind cell, unlike the other schemes, as :math:`F` must stay in [0,1].
+  The face arrays keep PLIC's edge states. The choice is made face by face, so the boxes sharing a
+  face get the same flux. A solver that calls PLIC directly gets the same fluxes from
+  ``PLIC::CorrectiveFluxes``;
+- with ``knownFaceState``, the face arrays are the edge states (``iconserv = 1``) or the fluxes
+  (``iconserv = -1``, copied). Any other ``iconserv`` aborts. With edge states, the fluxes get the
+  same correction as above where ``u_flux`` differs from ``u_mac``, so pass the ``u_mac`` that
+  they were computed with. Unlike the other schemes, a corrective ``u_flux`` then needs ``u_mac``
+  and :math:`F` with one filled ghost cell, whatever ``iconserv``.
+
+:math:`F` needs ``PLIC::nGrowF("myc_height")`` ghost cells, filled by ``PLIC::FillWallGhosts``,
+which carry the boundary conditions in place of the ``BCRec`` arguments; ``qnph``, ``divu``, the
+forcing ``fq``, the ``godunov_*`` flags, ``limiter_type`` and ``allow_inflow_on_outflow`` are not
+read. The reconstruction is always ``myc_height``: a solver that advects :math:`F` this way must
+pass ``"myc_height"`` to ``PLIC::FillWallGhosts`` and ``PLIC::SharpFaceDensity`` too, or the wall
+ghost cells and the face density come from other normals than the fluxes (or ``F`` has too few
+ghost cells). To call PLIC directly with another reconstruction, use
+``PLIC::ComputeEdgeStateAndFluxes``.
+
+On GPUs, check the Courant number of each level once with ``PLIC::CheckCourantNumber`` before the
+``MFIter`` loop: optimized GPU builds do not check it box by box, as that waits for the GPU, and
+neither do they check that ``iconserv`` is 1, or -1 with ``knownFaceState`` (other values are then
+treated as 1). A face Courant number above 1 makes the flux volumes read beyond the data, so a GPU
+solver that skips ``PLIC::CheckCourantNumber`` must bound its time step some other way. CPU builds
+and debug builds check both, box by box.
+``HydroUtils::ComputeConvectiveTerm`` accepts ``"PLIC"`` and adds nothing, as :math:`F` is advected
+in conservative form. ``"PLIC"`` aborts with embedded boundaries, and
+``HydroUtils::ExtrapVelToFaces`` does not accept it.
+
+.. note::
+
+   With GNUmake, add the ``PLIC`` directory to the build, which defines ``HYDRO_USE_PLIC``; without
+   it ``"PLIC"`` aborts. The name of the build directory does not depend on it, so after adding
+   ``PLIC`` to an existing build, run ``make clean`` to rebuild ``Utils``.
 
 Reconstructions
 ---------------
