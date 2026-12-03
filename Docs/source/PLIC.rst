@@ -73,9 +73,9 @@ The interface in a cell is the plane
 
 in the unit-cube coordinates :math:`\mathbf{x}` of the cell, with the liquid on the side
 :math:`\mathbf{m} \cdot \mathbf{x} \le \alpha`: the normal :math:`\mathbf{m}` points out of the
-liquid. A cell is *mixed* if :math:`\epsilon_p < F < 1 - \epsilon_p`, and *pure* otherwise, with
-:math:`\epsilon_p = 10^{-8}` (:math:`10^{-4}` in single precision), well above the noise that
-advection leaves in :math:`F`.
+liquid. A cell is *mixed* if :math:`\epsilon_p < F < 1 - \epsilon_p`, and *pure* otherwise. The
+tolerance :math:`\epsilon_p` is :math:`10^{-8}` in double precision and :math:`10^{-4}` in single
+precision, well above the noise that advection leaves in :math:`F`.
 
 The reconstruction, which selects how :math:`\mathbf{m}` is computed, is passed by name, as
 ``advection_type`` is in ``HydroUtils``: ``"youngs"``, ``"myc"`` or ``"myc_height"``.
@@ -84,7 +84,7 @@ The reconstruction, which selects how :math:`\mathbf{m}` is computed, is passed 
 .. _plic-reconstruction:
 
 Reconstruction (API ref. `PLIC::FitPlanes <https://amrex-fluids.github.io/amrex-hydro/Doxygen/html/namespacePLIC.html>`__)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+--------------------------------------------------------------------------------------------------------------------------
 
 In each mixed cell, a normal :math:`\mathbf{m}` is estimated from the volume fractions around the
 cell, and the constant :math:`\alpha` is then fixed so that the plane holds the volume fraction of
@@ -93,7 +93,7 @@ the cell. ``PLIC::FitPlanes`` stores the plane of each mixed cell as four compon
 own planes, so a solver needs ``FitPlanes`` only to inspect or reuse them.
 
 Volume and plane constant
-^^^^^^^^^^^^^^^^^^^^^^^^^
+~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Reflecting the cell so that every component of :math:`\mathbf{m}` is non-negative, and sorting them
 as :math:`m_1 \le m_2 \le m_3`, the liquid volume under the plane is the piecewise cubic of
@@ -102,9 +102,11 @@ as :math:`m_1 \le m_2 \le m_3`, the liquid volume under the plane is the piecewi
 .. math::
    :label: plic-volume
 
-   V(\alpha) = \frac{1}{6 m_1 m_2 m_3} \Big[ \alpha^3
-     - \sum_{d=1}^{3} H(\alpha - m_d)\,(\alpha - m_d)^3
-     + \sum_{d=1}^{3} H(\alpha - m_{\max} + m_d)\,(\alpha - m_{\max} + m_d)^3 \Big],
+   \begin{aligned}
+   V(\alpha) = \frac{1}{6 m_1 m_2 m_3} \Big[ \, \alpha^3
+     &- \sum_{d=1}^{3} H(\alpha - m_d)\,(\alpha - m_d)^3 \\
+     &+ \sum_{d=1}^{3} H(\alpha - m_{\max} + m_d)\,(\alpha - m_{\max} + m_d)^3 \, \Big],
+   \end{aligned}
 
 with :math:`H` the Heaviside function and :math:`m_{\max} = m_1 + m_2 + m_3 = 1`, for
 :math:`0 \le \alpha \le 1/2`; the symmetry :math:`V(1 - \alpha) = 1 - V(\alpha)` gives the other
@@ -112,12 +114,18 @@ half. The library evaluates :math:`V` and its inverse :math:`\alpha(F)` in the c
 :cite:`ScardovelliZaleski2000`, arranged as in :cite:`Kawano2016` so that they stay accurate when
 one or two components of :math:`\mathbf{m}` vanish (a 2D or grid-aligned interface) or are tiny:
 each range of :math:`F` between the breakpoints of :eq:`plic-volume` has its own expression, a
-cube root, a square root or the trigonometric root of a cubic. The plane constant in the cell frame
-is then :math:`\alpha = \alpha(F) + \sum_d \min(0, m_d)`. The same relations give the liquid in any
-sub-box of a cell, which the wall ghost cells and the face density use.
+cube root, a square root or the trigonometric root of a cubic. Undoing the reflection, the plane constant in the cell
+frame is
+
+.. math::
+
+   \alpha = \alpha(F) + \sum_d \min(0, m_d).
+
+The same relations give the liquid in any sub-box of a cell, which the wall ghost cells and the
+face density use.
 
 Normals
-^^^^^^^
+~~~~~~~
 
 =============== ======= ============================================================================
 Name            Reads   Normal
@@ -151,13 +159,14 @@ relative to its height direction.
 
 **Height functions** (``myc_height``). For the direction :math:`d` of the largest component of the
 MYC normal, the heights of the interface are the sums of :math:`F` over 7-cell columns along
-:math:`d`, :math:`H = \sum_{s=-3}^{3} F_{\mathbf{i} + (r + s)\mathbf{e}_d}`, through the cell and
-its tangential neighbours, centered on the row :math:`r \in \{-1, 0, 1\}` where the column through
-the cell crosses the interface. Their centered differences give the normal,
+:math:`d`, through the cell and its tangential neighbours, centered on the row
+:math:`r \in \{-1, 0, 1\}` where the column through the cell crosses the interface. Their
+centered differences give the normal,
 
 .. math::
    :label: plic-height
 
+   H_{\mathbf{i}} = \sum_{s=-3}^{3} F_{\mathbf{i} + (r + s)\,\mathbf{e}_d}, \qquad
    m_t = \frac{1}{2}\left(H_{\mathbf{i} - \mathbf{e}_t} - H_{\mathbf{i} + \mathbf{e}_t}\right),
    \qquad m_d = \sigma,
 
@@ -179,7 +188,7 @@ drops down to a radius of 0.6 cells. Eigenvectors are oriented by a fixed refere
 that the cells along a structure agree.
 
 Ghost cells
-^^^^^^^^^^^
+~~~~~~~~~~~
 
 An operator reads one more cell than its normal, for the planes of the first ghost layer, so
 :math:`F` needs ``PLIC::nGrowF(reconstruction)`` filled ghost cells: 2 for ``youngs`` and ``myc``,
@@ -193,7 +202,7 @@ An operator reads one more cell than its normal, for the planes of the first gho
 .. _plic-walls:
 
 Wall ghost cells (API ref. `PLIC::FillWallGhosts <https://amrex-fluids.github.io/amrex-hydro/Doxygen/html/namespacePLIC.html>`__)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+-----------------------------------------------------------------------------------------------------------------------------------------
 
 Extrapolated ghost cells beyond a wall make the interface meet the wall at 90 degrees, and the
 inconsistent normals near the wall unbalance gravity at a tilted interface. ``PLIC::FillWallGhosts``
@@ -272,7 +281,7 @@ depends neither on the box layout nor on the order of the faces.
 .. _plic-advection:
 
 Advection (API ref. `PLIC::ComputeEdgeStateAndFluxes <https://amrex-fluids.github.io/amrex-hydro/Doxygen/html/namespacePLIC.html>`__)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+----------------------------------------------------------------------------------------------------------------------------------------------
 
 ``PLIC::ComputeEdgeStateAndFluxes`` gives the fluxes and edge states of :math:`F` on the faces of a
 box, with the unsplit geometric fluxes of :cite:`OwkesDesjardins2014`. It is called in the solver's
@@ -289,7 +298,7 @@ Every face of the box is written, so in a tiled ``MFIter`` loop two tiles write 
 them (the same values): with OpenMP, give each tile its own face arrays, or loop without tiling.
 
 Flux volumes
-^^^^^^^^^^^^
+~~~~~~~~~~~~
 
 The liquid crossing a face over the step is the liquid inside its *flux volume*, the region swept
 through the face: bounded by the face, by its corners traced back along the flow over
@@ -344,7 +353,7 @@ whose cells lies within one cell of a mixed cell carries :math:`c` if its upwind
 nothing otherwise, as does a flux volume whose bounding box lies in pure cells of one phase.
 
 Fluxes and edge states
-^^^^^^^^^^^^^^^^^^^^^^
+~~~~~~~~~~~~~~~~~~~~~~
 
 From the liquid :math:`L` and the Courant number :math:`c` of a face normal to direction :math:`d`,
 
@@ -354,10 +363,11 @@ From the liquid :math:`L` and the Courant number :math:`c` of a face normal to d
    \mathrm{flux} = \frac{\Delta x_d}{\Delta t} \, L \; (\times A_d), \qquad
    F_{\mathrm{edge}} = \begin{cases}
      \min\big(1, \max(0, L/c)\big), & c \ne 0, \\
-     F \text{ of the upwind cell}, & c = 0,
+     F_{\mathrm{up}}, & c = 0,
    \end{cases}
 
-so that :math:`\mathrm{flux} = F_{\mathrm{edge}} \, u` wherever :math:`0 \le L/c \le 1`. Where
+with :math:`F_{\mathrm{up}}` the volume fraction of the upwind cell, held to :math:`[0,1]`, so that
+:math:`\mathrm{flux} = F_{\mathrm{edge}} \, u` wherever :math:`L/c` lies in :math:`[0,1]`. Where
 shear folds a flux volume onto itself, so that its net volume nearly cancels, :math:`L/c` can leave
 :math:`[0,1]`: the edge state is held to it, and it is the flux, not the edge state times
 :math:`u`, that conserves :math:`F`.
@@ -379,7 +389,7 @@ beyond a domain face that is not periodic is read, whatever its boundary conditi
 profile in those ghost faces is not seen: the faces on the domain boundary stand in for them.
 
 AMR and time stepping
-^^^^^^^^^^^^^^^^^^^^^
+~~~~~~~~~~~~~~~~~~~~~
 
 With one time step on all levels, a solver
 
@@ -400,31 +410,33 @@ the time factor of the ``FluxRegister`` is :math:`\Delta t`, as for any other sc
 .. _plic-corrective:
 
 Corrective velocities (API ref. `PLIC::CorrectiveFluxes <https://amrex-fluids.github.io/amrex-hydro/Doxygen/html/namespacePLIC.html>`__)
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-A multilevel synchronization may advect with a corrective face velocity :math:`u_{flux}` that
-differs from the :math:`u^{MAC}` the flux volumes were traced with. ``PLIC::CorrectiveFluxes``
+A multilevel synchronization may advect with a corrective face velocity :math:`u_{\mathrm{flux}}` that
+differs from the :math:`u^{\mathrm{MAC}}` the flux volumes were traced with. ``PLIC::CorrectiveFluxes``
 rewrites the fluxes on the faces where the two differ, bit for bit, as
-:math:`\mathrm{flux} = f_e \, u_{flux} \, (\times A_d)`, with
+:math:`\mathrm{flux} = f_e \, u_{\mathrm{flux}} \, (\times A_d)`, with
 
 .. math::
    :label: plic-corrective
 
    f_e = \begin{cases}
-     F_{\mathrm{edge}}, & u^{MAC} u_{flux} > 0, \\
-     \min\big(1, \max(0, F \text{ of the upwind cell of } u_{flux})\big), & \text{otherwise}.
+     F_{\mathrm{edge}}, & u^{\mathrm{MAC}} u_{\mathrm{flux}} > 0, \\
+     F_{\mathrm{up}}, & \text{otherwise},
    \end{cases}
 
-The edge states are upwinded by :math:`u^{MAC}`, so where :math:`u_{flux}` has the other sign, or
-:math:`u^{MAC}` is zero, the flux takes the upwind cell of :math:`u_{flux}` instead: it never draws
+where :math:`F_{\mathrm{up}}` is the volume fraction of the upwind cell of
+:math:`u_{\mathrm{flux}}`, held to :math:`[0,1]`. The edge states are upwinded by :math:`u^{\mathrm{MAC}}`,
+so where :math:`u_{\mathrm{flux}}` has the other sign, or :math:`u^{\mathrm{MAC}}` is zero, the flux takes
+the upwind cell of :math:`u_{\mathrm{flux}}` instead: it never draws
 on the downwind cell, as :math:`F` must stay in :math:`[0,1]`. The edge states are not changed. The
 choice is made face by face, so the boxes sharing a face get the same flux, and a direction whose
-:math:`u_{flux}` is the :math:`u^{MAC}` array itself is skipped.
+:math:`u_{\mathrm{flux}}` is the :math:`u^{\mathrm{MAC}}` array itself is skipped.
 
 .. _plic-hydroutils:
 
 Through ``HydroUtils``
-^^^^^^^^^^^^^^^^^^^^^^
+~~~~~~~~~~~~~~~~~~~~~~
 
 A solver that advects its scalars with ``HydroUtils::ComputeFluxesOnBoxFromState`` can advect
 :math:`F` with the same call and ``advection_type = "PLIC"``, with ``ncomp = 1``, ``iconserv = 1``
@@ -466,7 +478,7 @@ in conservative form. ``"PLIC"`` aborts with embedded boundaries, and
 .. _plic-projection:
 
 Face density (API ref. `PLIC::SharpFaceDensity <https://amrex-fluids.github.io/amrex-hydro/Doxygen/html/namespacePLIC.html>`__)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+-----------------------------------------------------------------------------------------------------------------------------------
 
 The solver owns the projection, whose face coefficient for a variable density is
 :math:`1/\rho_f` (see :ref:`mac_proj`). With the mixture density of :math:`F` averaged to the faces,
@@ -503,7 +515,7 @@ its mean density at its own middle rather than at the face.
 .. _plic-momentum:
 
 Mass and momentum (API ref. `PLIC::ComputeMassMomentumFluxes <https://amrex-fluids.github.io/amrex-hydro/Doxygen/html/namespacePLIC.html>`__)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+-----------------------------------------------------------------------------------------------------------------------------------------------
 
 With a large density ratio, momentum advected in conservative form must move with the mass that
 carries it. A gas cell next to the interface that receives liquid momentum with a gas mass, or the
@@ -567,13 +579,14 @@ before it has the face velocity of its momentum scheme can also cut them once, i
 
 .. code-block:: cpp
 
-   // With the volume fraction: liquid fluxes, mass fluxes, and momentum fluxes near the interface
+   // With the volume fraction: the liquid and mass fluxes, and the
+   // momentum fluxes near the interface
    PLIC::ComputeEdgeStateAndFluxes(bx, AMREX_D_DECL(fx, fy, fz), AMREX_D_DECL(ex, ey, ez),
                                    AMREX_D_DECL(mx, my, mz), AMREX_D_DECL(px, py, pz),
                                    F, vel, AMREX_D_DECL(umac, vmac, wmac), geom, dt,
                                    rho_l, rho_g, reconstruction);
 
-   // Later, with the face velocity: the momentum fluxes away from the interface
+   // Later, with the face velocity: the momentum fluxes elsewhere
    PLIC::FarFieldMomentumFluxes(bx, AMREX_D_DECL(px, py, pz), AMREX_D_DECL(mx, my, mz),
                                 AMREX_D_DECL(vfx, vfy, vfz));
 
@@ -592,21 +605,21 @@ overwritten rather than reaching the momentum update; a debug build asserts that
 **Corrective velocities.** Where ``PLIC::CorrectiveFluxes`` (or ``HydroUtils`` with ``u_flux``)
 rewrites the volume fraction fluxes, the mass and momentum fluxes must follow, or
 :math:`\rho^{n+1}` is no longer the mixture density of :math:`F^{n+1}` on those faces.
-``PLIC::CorrectiveMassMomentumFluxes`` does that, with the same :math:`u^{MAC}` and
-:math:`u_{flux}`: on the faces where they differ,
+``PLIC::CorrectiveMassMomentumFluxes`` does that, with the same :math:`u^{\mathrm{MAC}}` and
+:math:`u_{\mathrm{flux}}`: on the faces where they differ,
 
 .. math::
 
-   \mathrm{mflux} = \big(\rho_l f_e + \rho_g (1 - f_e)\big) \, u_{flux} \; (\times A_d), \qquad
+   \mathrm{mflux} = \big(\rho_l f_e + \rho_g (1 - f_e)\big) \, u_{\mathrm{flux}} \; (\times A_d), \qquad
    \mathrm{pflux} = \mathrm{mflux} \; \U_c,
 
 with :math:`f_e` from :eq:`plic-corrective` and the phase densities of the upwind cell of
-:math:`u_{flux}`. The velocity :math:`\U_c` is that of where the mass comes from. Where
-:math:`u_{flux}` has the sign of :math:`u^{MAC}`, the face keeps its velocity,
+:math:`u_{\mathrm{flux}}`. The velocity :math:`\U_c` is that of where the mass comes from. Where
+:math:`u_{\mathrm{flux}}` has the sign of :math:`u^{\mathrm{MAC}}`, the face keeps its velocity,
 :math:`\mathrm{pflux}/\mathrm{mflux}` before the correction: :math:`\bar{\U}` near the interface,
 ``vel_face`` away from it. A face still marked with ``PLIC::far_field_mark`` stays marked. Where
-:math:`u_{flux}` is reversed, or :math:`u^{MAC}` is zero, :math:`\U_c` is the cell velocity ``vel``
-of the upwind cell of :math:`u_{flux}`. The function reads :math:`F^n` and the uncorrected fluxes, so
+:math:`u_{\mathrm{flux}}` is reversed, or :math:`u^{\mathrm{MAC}}` is zero, :math:`\U_c` is the cell velocity ``vel``
+of the upwind cell of :math:`u_{\mathrm{flux}}`. The function reads :math:`F^n` and the uncorrected fluxes, so
 call it, like ``PLIC::CorrectiveFluxes``, once, before :math:`F` is updated.
 
 All the mass and momentum functions follow the conventions of ``PLIC::ComputeEdgeStateAndFluxes``,
@@ -633,13 +646,15 @@ advects :math:`F` with PLIC and projects with the face density of :ref:`plic-pro
    // On GPUs, check the Courant number once for the level
    PLIC::CheckCourantNumber(AMREX_D_DECL(umac[0], umac[1], umac[2]), geom, dt);
 
-   for (MFIter mfi(F); mfi.isValid(); ++mfi) {   // no tiling: every face of bx is written
+   // No tiling: every face of bx is written
+   for (MFIter mfi(F); mfi.isValid(); ++mfi) {
        const Box& bx = mfi.validbox();
        PLIC::ComputeEdgeStateAndFluxes(bx,
            AMREX_D_DECL(flux[0].array(mfi), flux[1].array(mfi), flux[2].array(mfi)),
            AMREX_D_DECL(face[0].array(mfi), face[1].array(mfi), face[2].array(mfi)),
            F.const_array(mfi),
-           AMREX_D_DECL(umac[0].const_array(mfi), umac[1].const_array(mfi), umac[2].const_array(mfi)),
+           AMREX_D_DECL(umac[0].const_array(mfi), umac[1].const_array(mfi),
+                        umac[2].const_array(mfi)),
            geom, dt, reconstruction,
            /*fluxes_are_area_weighted=*/false, /*check_courant=*/false);
    }
