@@ -13,9 +13,10 @@ holds liquid, and it obeys
 .. math::
    :label: plic-vof
 
-   \frac{\partial F}{\partial t} + \nabla \cdot (\U F) = F \, \nabla \cdot \U = 0
+   \frac{\partial F}{\partial t} + \nabla \cdot (\U F) = F \, \nabla \cdot \U,
 
-for a divergence-free velocity. Discretized with cell averages, :math:`F` should keep three
+whose right side vanishes for a divergence-free velocity, and where the liquid is incompressible
+(:ref:`plic-divergence`). Discretized with cell averages, :math:`F` should keep three
 properties that ordinary advection schemes lose: it should stay in :math:`[0,1]`, the liquid volume
 should be conserved to round-off, and the interface should stay sharp, one cell thick, whatever the
 distance it travels. Geometric VOF keeps all three by computing each flux as the exact volume of
@@ -333,8 +334,9 @@ the Courant number :math:`c` of the face. Two tetrahedra are added from an apex 
 centroid of the traced face to its two triangles; their volume is linear in the normal coordinate
 of :math:`o`, which is solved for so that the total signed volume is exactly :math:`c`
 :cite:`OwkesDesjardins2014`. The volumes swept through the faces of a cell then add up to
-:math:`\Delta t` times the discrete divergence of the face velocities, zero after a MAC projection,
-so the update :eq:`plic-update` keeps a pure cell pure. The apex is held within one cell of the face. Where the
+:math:`\Delta t` times the discrete divergence of the face velocities, whatever it is: the method
+adds no divergence of its own, and the update :eq:`plic-update` keeps a pure cell pure wherever that
+divergence is zero, as it is everywhere after an incompressible MAC projection. The apex is held within one cell of the face. Where the
 traced face has almost no extent normal to the face, as under strong shear, the apex would lie far
 beyond, and the flux volume falls short of :math:`c`; its liquid is then taken as :math:`c` times
 the liquid fraction of what remains, so that a face in pure liquid still carries :math:`c`.
@@ -379,14 +381,44 @@ there, but next to the interface :math:`F` can leave :math:`[0,1]` by more than 
 depends only on data around its face, computed in coordinates relative to the face, so boxes
 sharing a face, and periodic images, get the same flux to the bit.
 
-**Requirements.** The face velocities must be at :math:`t^{n+1/2}`, discretely divergence-free and
-the same on faces shared by boxes (as after a MAC projection), with one filled ghost layer, and the
+**Requirements.** The face velocities must be at :math:`t^{n+1/2}`, with the discrete divergence
+the solver intends (zero, or that of :ref:`plic-divergence`) and the same on faces shared by boxes
+(as after a MAC projection), with one filled ghost layer, and the
 face Courant number :math:`|u| \Delta t / \Delta x_d` below 1 on the faces of the box and its first
 ghost faces. That is checked in every build, box by box. The check waits for the GPU, so that the
 boxes of the loop do not overlap: on GPUs, check the level once with ``PLIC::CheckCourantNumber``
 before the loop and pass ``check_courant = false``. The time step must be positive. No ghost face
 beyond a domain face that is not periodic is read, whatever its boundary condition, so an inflow
 profile in those ghost faces is not seen: the faces on the domain boundary stand in for them.
+
+.. _plic-divergence:
+
+Non-zero divergence
+~~~~~~~~~~~~~~~~~~~
+
+A low Mach solver projects onto :math:`\nabla \cdot \U = S`, from heating, composition or phase
+change, rather than zero. The fluxes need no change. Each flux volume holds exactly the Courant
+number of its face, so the flux volumes of a cell add up to :math:`\Delta t \, S`, the discrete
+divergence that the projection imposed, and as they tile, :eq:`plic-update` gives each cell the
+liquid of the region that the flow carries into it over the step. Then:
+
+- the liquid volume is conserved to round-off, whatever :math:`S`;
+- with an incompressible liquid, the usual case, :math:`S = 0` in the liquid, where :eq:`plic-vof`
+  has no source: pure liquid cells stay pure, pure gas cells stay empty whatever :math:`S`, and gas
+  that expands or contracts in a mixed cell moves the interface through the fluxes, with no source
+  term in :eq:`plic-update`;
+- where :math:`S > 0` the region carried into a cell is smaller than the cell, and :math:`F` stays in
+  :math:`[0,1]` up to round-off, in mixed cells too. Where :math:`S < 0` in a cell that holds
+  liquid, it is larger, and :math:`F` can exceed 1 by more than round-off: the library does not
+  clip it;
+- a liquid that dilates itself, at a rate :math:`S_l` per unit liquid volume, gains volume that no
+  flux carries: the solver adds :math:`\Delta t \, F \, S_l` to :eq:`plic-update`.
+
+The mass and momentum fluxes (:ref:`plic-momentum`) need no change either, as they carry the mass
+of the same flux volumes. With constant phase densities, :math:`\rho^{n+1}` then falls short of the
+mixture density of :math:`F^{n+1}` by :math:`\Delta t \, \rho_g S` where the gas dilates: the change
+of the gas density, which the solver's equation of state gives, as for phase densities that vary.
+``HydroUtils`` does not read ``divu`` for ``"PLIC"``, as the fluxes do not need it.
 
 AMR and time stepping
 ~~~~~~~~~~~~~~~~~~~~~
@@ -531,8 +563,8 @@ mixture density of :math:`F^n` (``PLIC::mixture``), the solver updates
    \rho^{n+1} = \rho^n - \Delta t \, \nabla \cdot \mathbf{mflux}, \qquad
    (\rho \U)^{n+1} = (\rho \U)^n - \Delta t \, \nabla \cdot \mathbf{pflux},
 
-and :math:`\rho^{n+1}` is then the mixture density of :math:`F^{n+1}` to round-off, so a uniform
-velocity stays uniform across the interface whatever the density ratio.
+and, for a divergence-free velocity, :math:`\rho^{n+1}` is then the mixture density of
+:math:`F^{n+1}` to round-off, so a uniform velocity stays uniform across the interface whatever the density ratio.
 
 **Near the interface.** Each piece of a flux volume lies in one cell and carries, besides its liquid
 volume :math:`l_p` and gas volume :math:`g_p`, the phase densities :math:`\rho_{l,p}, \rho_{g,p}`
@@ -685,9 +717,9 @@ Verification
 
 ``Tests/PLIC`` checks the plane geometry, the normals, the plane fit, the wall ghost cells, the face
 density and the mass and momentum fluxes, each to round-off. It is also a small AMR solver over the
-library, with a prescribed, discretely divergence-free velocity from a vector potential, and inputs
-for Zalesak's disk :cite:`Zalesak1979`, the time-reversed single vortex :cite:`RiderKothe1998`, the
-3D deformation field of :cite:`LeVeque1996` and a contact line. Each returns to its initial shape
+library, with a prescribed velocity from a vector potential, discretely divergence-free, to which a
+band of expanding gas can be added, and inputs for Zalesak's disk :cite:`Zalesak1979`, the time-reversed single vortex :cite:`RiderKothe1998`, the
+3D deformation field of :cite:`LeVeque1996`, a contact line and a non-zero divergence. Each returns to its initial shape
 after one period, so the shape error is the :math:`L^1` difference from the initial volume fraction.
 A run fails when its checks do not hold. With 3 levels and ``myc_height``:
 
@@ -698,7 +730,14 @@ Input                     Case                                        L1 shape e
 ``inputs.2d.zalesak``     slotted disk, one revolution                4.49e-4
 ``inputs.2d.wall_vortex`` circle cut by a wall, a free contact line   6.17e-4
 ``inputs.3d.deform``      sphere in the deformation field             5.95e-4
+``inputs.2d.expand``      circle beside a band of expanding gas       1.11e-5
 ========================= =========================================== ==============
+
+In ``inputs.2d.expand`` the circle, in a weaker vortex, is pushed by gas whose discrete divergence
+is 1 in the band and 0 elsewhere, and which contracts again in the second half of the period: the
+shape error is that without the band (1.17e-5), as the method adds no divergence of its own.
+``inputs.2d.dilate`` expands both phases, on one level, so that every cell of the circle becomes
+mixed: the liquid volume is conserved, and :math:`F` stays in :math:`[0,1]`, to round-off.
 
 On uniform grids the single vortex converges at about second order (1.87e-3, 4.66e-4 and 1.39e-4
 on :math:`64^2`, :math:`128^2` and :math:`256^2` cells); Zalesak's disk is limited to about first
@@ -723,3 +762,5 @@ Limitations
 - **Momentum through HydroUtils.** ``advection_type = "PLIC"`` advects :math:`F` only; a solver
   calls the mass and momentum functions directly.
 - **Time step.** The face Courant number must stay below 1 on every face.
+- **Compression.** Where the discrete divergence is negative in a cell that holds liquid,
+  :math:`F` can exceed 1 (:ref:`plic-divergence`).

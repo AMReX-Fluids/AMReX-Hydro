@@ -58,6 +58,14 @@ public:
         pp.query("period", m_prob.period);
         pp.query("slot_width", m_prob.slot_width);
         pp.query("slot_length", m_prob.slot_length);
+        pp.query("vortex_scale", m_prob.vortex_scale);
+        pp.query("expansion_rate", m_prob.expansion_rate);
+        pp.query("expansion_lo", m_prob.expansion_lo);
+        pp.query("expansion_hi", m_prob.expansion_hi);
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(m_prob.expansion_hi >= m_prob.expansion_lo,
+                                         "prob.expansion_hi must not be below prob.expansion_lo");
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(m_prob.expansion_rate == 0.0_rt || !Geom(0).isPeriodic(0),
+                                         "an expansion needs a domain that is not periodic in x");
         Vector<Real> v;
         if (pp.queryarr("center", v)) { for (int d = 0; d < AMREX_SPACEDIM; ++d) { m_prob.center[d] = v[d]; } }
 
@@ -546,6 +554,17 @@ public:
             m_umac0[lev][d].define(convert(ba, IntVect::TheDimensionVector(d)), dm, 1, 1);
         }
         testutils::FaceVelocityFromPotential(GetArrOfPtrs(m_umac0[lev]), Geom(lev), 0.0_rt, Potential{m_prob});
+        if (m_prob.expansion_rate != 0.0_rt) {
+            // The divergent part, scaled by the time factor with the rest (see Velocity)
+            const auto prob = m_prob;
+            const Real xlo = Geom(lev).ProbLo(0);
+            const Real dx = Geom(lev).CellSize(0);
+            auto const& u = m_umac0[lev][0].arrays();
+            ParallelFor(m_umac0[lev][0], IntVect(1), [=] AMREX_GPU_DEVICE (int b, int i, int j, int k) noexcept {
+                u[b](i, j, k) += expansion_velocity(xlo + static_cast<Real>(i) * dx, prob);
+            });
+            Gpu::streamSynchronize();
+        }
         // Ghost faces across a periodic boundary from their images, as a solver's would be: the
         // velocity of the rotation of Zalesak's disk is not periodic
         for (auto& u : m_umac0[lev]) { u.FillBoundary(Geom(lev).periodicity()); }

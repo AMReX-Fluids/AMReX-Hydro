@@ -18,6 +18,8 @@ mpirun -np 4 ./main2d.gnu.MPI.ex inputs.2d.vortex
 | `inputs.2d.zalesak`     | Zalesak's slotted disk, one revolution, 3 levels                |
 | `inputs.2d.wall_vortex` | Circle cut by a wall, in the same flow, through `HydroUtils`     |
 | `inputs.3d.deform`      | Sphere in LeVeque's deformation field, 3 levels, through `HydroUtils` |
+| `inputs.2d.expand`      | Circle beside a band of expanding gas, 3 levels, through `HydroUtils` |
+| `inputs.2d.dilate`      | Circle in a band where both phases expand, through `HydroUtils`  |
 | `inputs.momentum`       | Mass and momentum fluxes, density ratio 1000                    |
 
 The advection cases return to their initial shape at `t = prob.period`, so the shape error is the L1
@@ -27,6 +29,10 @@ parameters set the checks. With `test.use_hydroutils = 1` the test advects F as 
 other scalar, through `HydroUtils::ComputeFluxesOnBoxFromState` with `advection_type = "PLIC"`, and
 checks that it gives the fluxes and edge states of `PLIC::ComputeEdgeStateAndFluxes` to the bit, on
 the first step and every `test.hydroutils_int` steps (default 10; 1 checks every step).
+`prob.expansion_rate`, `prob.expansion_lo` and `prob.expansion_hi` add a velocity (U(x), 0, 0) whose
+discrete divergence is `expansion_rate` in the cells with `expansion_lo < x < expansion_hi` and 0
+elsewhere, scaled in time with the rest (its outflow leaves through the high x face, which must not be
+periodic); `prob.vortex_scale` scales the single vortex.
 `test.plot_file = <name>` writes the final volume fraction as a plotfile (component `vof`, every
 level), e.g. `mpirun -np 4 ./main2d.gnu.MPI.ex inputs.2d.vortex test.plot_file=plt`.
 
@@ -135,12 +141,22 @@ across the domain, and the vortex in a box with walls, and checks, to round-off,
 In every advection case the liquid volume is conserved to round-off per step (about 1e-15) and F
 leaves [0,1] by round-off only. The results do not depend on the box layout or the number of ranks.
 
+`inputs.2d.expand` pushes a circle in a weaker vortex with gas whose discrete divergence is 1 in the
+band x in [1/16, 1/4] and 0 elsewhere; both reverse at half the period, so that the gas contracts
+again. The liquid stays out of the band, and the shape error is that without it (1.17e-5 with
+`prob.expansion_rate = 0`): the scheme adds no divergence of its own. `inputs.2d.dilate` expands both
+phases, so that every cell of the circle becomes mixed, and checks the volume and the bounds only. With
+`prob.expansion_hi = 0.5 prob.expansion_rate = 0.25` in `inputs.2d.expand`, the band takes in the
+circle: the liquid volume is still conserved to round-off, and F stays in [0,1] while the band
+expands, but leaves it by about 0.16 once it contracts, as documented.
+
 | Input                   | L1 shape error |
 |-------------------------|----------------|
 | `inputs.2d.vortex`      | 1.39e-4        |
 | `inputs.2d.zalesak`     | 4.49e-4        |
 | `inputs.2d.wall_vortex` | 6.17e-4        |
 | `inputs.3d.deform`      | 5.95e-4        |
+| `inputs.2d.expand`      | 1.11e-5        |
 
 L1 shape error on uniform grids (single vortex with `amr.fixed_dt = 0.5/n`):
 
