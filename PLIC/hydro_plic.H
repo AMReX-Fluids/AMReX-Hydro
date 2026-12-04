@@ -242,6 +242,11 @@ void ComputeMassMomentumFluxes (amrex::Box const& bx,
  * \brief The value of the momentum flux of a face away from the interface left for
  *        FarFieldMomentumFluxes: a quiet NaN, so that a face it does not fill (a smaller box, or a
  *        missed call) shows up in the momentum update rather than passing silently.
+ *
+ * FarFieldMomentumFluxes takes any NaN in the first component of pflux for the mark: a NaN computed
+ * on a face near the interface, from unfilled ghost cells of vel for instance, is overwritten there
+ * rather than reaching the momentum update. A debug build asserts that the fluxes near the interface
+ * are not NaN.
  */
 inline constexpr amrex::Real far_field_mark = std::numeric_limits<amrex::Real>::quiet_NaN();
 
@@ -327,7 +332,9 @@ void ComputeEdgeStateAndFluxes (amrex::Box const& bx,
  *        ComputeEdgeStateAndFluxes overload with mass and momentum fluxes marks with far_field_mark.
  *
  * The faces are those marked in pflux, so it needs no volume fraction: the solver may have updated F
- * since. The faces near the interface are left as they are.
+ * since. The faces near the interface are left as they are. Faces that CorrectiveMassMomentumFluxes
+ * marked, without vel_face, are filled likewise, with their corrected mass flux. Any NaN in the
+ * first component of pflux counts as the mark (see far_field_mark).
  *
  * \param pflux_x     momentum flux on the x faces of bx, completed in place (likewise y, z)
  * \param mflux_x     mass flux on the x faces of bx, from ComputeEdgeStateAndFluxes
@@ -351,18 +358,27 @@ void FarFieldMomentumFluxes (amrex::Box const& bx,
  *        the volume fraction flux of CorrectiveFluxes.
  *
  * There the mass flux is (rho_l fe + rho_g (1 - fe)) u_flux, with fe the liquid fraction of
- * CorrectiveFluxes and the phase densities of the upwind cell of u_flux, and the momentum flux is
- * the mass flux times vel_face. With constant phase densities, rho^{n+1} is then the mixture
- * density of the F^{n+1} of the corrected fluxes, to round-off, as without a correction. Decided
- * face by face, as CorrectiveFluxes; a direction whose u_flux is the umac array itself is skipped.
- * Call it with the same umac and u_flux as CorrectiveFluxes, on the fluxes from the same cuts.
+ * CorrectiveFluxes and the phase densities of the upwind cell of u_flux. With constant phase
+ * densities, rho^{n+1} is then the mixture density of the F^{n+1} of the corrected fluxes, to
+ * round-off, as without a correction. Decided face by face, as CorrectiveFluxes; a direction whose
+ * u_flux is the umac array itself is skipped. Call it with the same umac and u_flux as
+ * CorrectiveFluxes, on the fluxes from the same cuts, and before F is updated: it reads F at t^n.
+ *
+ * The momentum flux is the mass flux times the velocity of the cell the mass comes from: vel_face
+ * where u_flux has the sign of umac, since vel_face is upwinded by umac, and otherwise (u_flux
+ * reversed, or umac zero) vel in the upwind cell of u_flux. Without vel_face (empty Array4s), the
+ * faces that need it are marked with far_field_mark, so that a solver following the two calls of
+ * the ComputeEdgeStateAndFluxes overload without vel_face can correct the fluxes with the first and
+ * fill them with FarFieldMomentumFluxes after F is updated, to the bit as with vel_face.
  *
  * \param mflux_x     mass flux on the x faces of bx, from the mass and momentum fluxes (likewise y, z)
  * \param pflux_x     momentum flux on the x faces of bx, AMREX_SPACEDIM components, likewise
  * \param face_x      edge states on the x faces of bx, upwinded by umac, from ComputeEdgeStateAndFluxes
  * \param F           volume fraction at t^n, with one filled ghost cell
+ * \param vel         cell-centered velocity at t^n, AMREX_SPACEDIM components, with one filled
+ *                    ghost layer, as for ComputeMassMomentumFluxes
  * \param vel_face_x  velocity on the x faces of bx, AMREX_SPACEDIM components, as for
- *                    ComputeMassMomentumFluxes
+ *                    ComputeMassMomentumFluxes, or an empty Array4 (likewise y, z)
  * \param umac        the face velocity the fluxes were computed with (likewise vmac, wmac)
  * \param uflux       the corrective face velocity (likewise vflux, wflux)
  * \param geom        geometry of the level
@@ -381,6 +397,7 @@ void CorrectiveMassMomentumFluxes (amrex::Box const& bx,
                                                 amrex::Array4<amrex::Real const> const& face_y,
                                                 amrex::Array4<amrex::Real const> const& face_z),
                                    amrex::Array4<amrex::Real const> const& F,
+                                   amrex::Array4<amrex::Real const> const& vel,
                                    AMREX_D_DECL(amrex::Array4<amrex::Real const> const& vel_face_x,
                                                 amrex::Array4<amrex::Real const> const& vel_face_y,
                                                 amrex::Array4<amrex::Real const> const& vel_face_z),

@@ -48,7 +48,9 @@ Real max_diff (MultiFab const& a, MultiFab const& b)
         Real e = 0.0_rt;
         for (int c = 0; c < nc; ++c) {
             const Real ec = std::abs(x(i, j, k, c));
-            if (!(ec <= e)) { e = ec; }
+            // max(e, NaN) may give e, and !(ec <= e) would let a later component replace a NaN
+            if (amrex::isnan(ec)) { return ec; }
+            e = amrex::max(e, ec);
         }
         return e;
     });
@@ -73,29 +75,72 @@ Real max_diff (FaceSet const& a, FaceSet const& b, bool liquid)
     return diff;
 }
 
+// Copy the fluxes of a set, the NaN marks included
+void copy (FaceSet& dst, FaceSet const& src)
+{
+    for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+        MultiFab::Copy(dst.flux[d], src.flux[d], 0, 0, 1, 0);
+        MultiFab::Copy(dst.face[d], src.face[d], 0, 0, 1, 0);
+        MultiFab::Copy(dst.mflux[d], src.mflux[d], 0, 0, 1, 0);
+        MultiFab::Copy(dst.pflux[d], src.pflux[d], 0, 0, AMREX_SPACEDIM, 0);
+    }
+}
+
+// Beyond the domain faces, a ghost cell takes the value of the nearest cell of the domain, as
+// first-order extrapolation by a solver gives. After FillBoundary, which fills those it reads.
+void extrapolate_beyond_domain (MultiFab& mf, Geometry const& geom)
+{
+    const Box domain = geom.Domain();
+    const int nc = mf.nComp();
+    for (MFIter mfi(mf); mfi.isValid(); ++mfi) {
+        auto const& a = mf.array(mfi);
+        ParallelFor(mfi.fabbox(), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
+            amrex::ignore_unused(k); // 2D
+            const IntVect iv(AMREX_D_DECL(i, j, k));
+            if (domain.contains(iv)) { return; }
+            IntVect in;
+            for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+                in[d] = amrex::Clamp(iv[d], domain.smallEnd(d), domain.bigEnd(d));
+            }
+            for (int c = 0; c < nc; ++c) { a(iv, c) = a(in, c); }
+        });
+    }
+    Gpu::streamSynchronize();
+}
+
 } // namespace
 
 // A drop in a uniform and in a vortex flow, with a density ratio of 1000, on one periodic level of
 // several boxes: F, the density and the momentum advanced together, as a solver with momentum in
 // conservative form would. The phase densities are values, then fields that vary across the domain.
+// Last, the vortex in a box with walls, which it does not cross.
 void check_momentum ()
 {
     Print() << "momentum\n";
     const int n = 64;
-    const Geometry geom = unit_geometry(n, IntVect(1));
-    BoxArray ba(geom.Domain());
-    ba.maxSize(16);
-    const DistributionMapping dm(ba);
     const std::string reconstruction = "myc_height";
     const Real rho_l = 1000.0_rt;
     const Real rho_g = 1.0_rt;
     const Real dt = 0.25_rt / static_cast<Real>(n);
     const int nsteps = 8;
-    const auto dxinv = geom.InvCellSizeArray();
 
-    for (int test_case = 0; test_case < 4; ++test_case) {
-        const bool uniform = (test_case % 2 == 0);
-        const bool fields = (test_case >= 2);
+    for (int test_case = 0; test_case < 5; ++test_case) {
+        const bool uniform = (test_case == 0 || test_case == 2);
+        const bool fields = (test_case == 2 || test_case == 3);
+        const bool walls = (test_case == 4);
+        const Geometry geom = unit_geometry(n, IntVect(walls ? 0 : 1));
+        BoxArray ba(geom.Domain());
+        ba.maxSize(16);
+        const DistributionMapping dm(ba);
+        const auto dxinv = geom.InvCellSizeArray();
+        // The face areas, for the area-weighted fluxes
+        Array<Real, AMREX_SPACEDIM> area{};
+        for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+            area[d] = 1.0_rt;
+            for (int t = 0; t < AMREX_SPACEDIM; ++t) {
+                if (t != d) { area[d] *= geom.CellSize(t); }
+            }
+        }
         ProbParm prob;
         prob.type = uniform ? Prob::Translate : Prob::Vortex;
         prob.center = {AMREX_D_DECL(0.5_rt, 0.5_rt, 0.5_rt)};
@@ -108,6 +153,7 @@ void check_momentum ()
         });
         Gpu::streamSynchronize();
         F.FillBoundary(geom.periodicity());
+        if (walls) { extrapolate_beyond_domain(F, geom); }
 
         // The phase density fields: varying, or uniform at the values, which must give the fluxes of
         // the values to the bit
@@ -134,8 +180,12 @@ void check_momentum ()
 
         // The fluxes of the separate calls (sep), of one set of cuts completed by
         // FarFieldMomentumFluxes after the update of F (cuts), of the values from uniform fields
-        // (uniform, mass and momentum only) and of one call with vel_face (one_call)
-        FaceSet sep(ba, dm), cuts(ba, dm), uniform_fields(ba, dm), one_call(ba, dm), corrected(ba, dm);
+        // (uniform, mass and momentum only) and of one call with vel_face (one_call). With the
+        // corrective velocity: the separate calls (corrected), the one set of cuts corrected without
+        // vel_face and completed after the update of F (corrected_cuts), and area-weighted (aw).
+        FaceSet sep(ba, dm), cuts(ba, dm), uniform_fields(ba, dm), one_call(ba, dm), corrected(ba, dm),
+                corrected_cuts(ba, dm), aw(ba, dm);
+        const Array4<Real const> no_vface{};
         FaceMFs um, vface, uflux;
         for (int d = 0; d < AMREX_SPACEDIM; ++d) {
             const BoxArray fba = convert(ba, IntVect::TheDimensionVector(d));
@@ -162,6 +212,7 @@ void check_momentum ()
         MultiFab vel(ba, dm, AMREX_SPACEDIM, 1);
         average_face_to_cellcenter(vel, 0, GetArrOfConstPtrs(um));
         vel.FillBoundary(geom.periodicity());
+        if (walls) { extrapolate_beyond_domain(vel, geom); }
         MultiFab vel0(ba, dm, AMREX_SPACEDIM, 0);
         MultiFab::Copy(vel0, vel, 0, 0, AMREX_SPACEDIM, 0);
         MultiFab rho(ba, dm, 1, 0);
@@ -181,9 +232,14 @@ void check_momentum ()
         }
         Array<Real, AMREX_SPACEDIM> mom0{};
         for (int c = 0; c < AMREX_SPACEDIM; ++c) { mom0[c] = mom.sum(c); }
+        Real umax = 0.0_rt;
+        for (int c = 0; c < AMREX_SPACEDIM; ++c) { umax = max(umax, vel0.norminf(c)); }
 
         Real rho_err = 0.0_rt;
         Real corrected_err = 0.0_rt;
+        Real corrected_mom_diff = 0.0_rt;
+        Real corrected_two_stage_diff = 0.0_rt;
+        Real aw_err = 0.0_rt;
         Real two_stage_diff = 0.0_rt;
         Real field_diff = 0.0_rt;
         Real one_call_diff = 0.0_rt;
@@ -227,6 +283,11 @@ void check_momentum ()
                                                 PLIC_FACES(vface, const_array), PLIC_FACES(um, const_array),
                                                 geom, dt, rl, rg, reconstruction);
 
+                PLIC::ComputeEdgeStateAndFluxes(bx, PLIC_FACES(aw.flux, array), PLIC_FACES(aw.face, array),
+                                                PLIC_FACES(aw.mflux, array), PLIC_FACES(aw.pflux, array), Fa, va,
+                                                PLIC_FACES(vface, const_array), PLIC_FACES(um, const_array),
+                                                geom, dt, rl, rg, reconstruction, true);
+
                 if (!fields) {
                     PLIC::ComputeMassMomentumFluxes(bx, PLIC_FACES(uniform_fields.mflux, array),
                                                     PLIC_FACES(uniform_fields.pflux, array), Fa, va,
@@ -238,38 +299,97 @@ void check_momentum ()
             Gpu::streamSynchronize();
             one_call_diff = std::max(one_call_diff, max_diff(sep, one_call, true));
 
-            // With the corrective velocity, on every face the mass flux carries the liquid of the
-            // corrected volume fraction flux at rho_l and the rest of u_flux at rho_g
-            if (!fields) {
-                for (int d = 0; d < AMREX_SPACEDIM; ++d) {
-                    MultiFab::Copy(corrected.flux[d], sep.flux[d], 0, 0, 1, 0);
-                    MultiFab::Copy(corrected.mflux[d], sep.mflux[d], 0, 0, 1, 0);
-                    MultiFab::Copy(corrected.pflux[d], sep.pflux[d], 0, 0, AMREX_SPACEDIM, 0);
-                }
-                for (MFIter mfi(F); mfi.isValid(); ++mfi) {
-                    const Box& bx = mfi.validbox();
-                    PLIC::CorrectiveFluxes(bx, PLIC_FACES(corrected.flux, array), PLIC_FACES(sep.face, const_array),
-                                           F.const_array(mfi), PLIC_FACES(um, const_array),
-                                           PLIC_FACES(uflux, const_array), geom);
-                    PLIC::CorrectiveMassMomentumFluxes(bx, PLIC_FACES(corrected.mflux, array),
-                                                       PLIC_FACES(corrected.pflux, array),
-                                                       PLIC_FACES(sep.face, const_array), F.const_array(mfi),
-                                                       PLIC_FACES(vface, const_array), PLIC_FACES(um, const_array),
-                                                       PLIC_FACES(uflux, const_array), geom,
-                                                       pd_l.const_array(mfi), pd_g.const_array(mfi));
-                }
-                Gpu::streamSynchronize();
-                for (int d = 0; d < AMREX_SPACEDIM; ++d) {
-                    auto const& fl = corrected.flux[d].const_arrays();
-                    auto const& mf = corrected.mflux[d].const_arrays();
-                    auto const& uf = uflux[d].const_arrays();
-                    const Real err = ParReduce(TypeList<ReduceOpMax>{}, TypeList<Real>{}, corrected.flux[d], IntVect(0),
-                        [=] AMREX_GPU_DEVICE (int b, int i, int j, int k) -> GpuTuple<Real> {
-                            const Real l = fl[b](i, j, k);
-                            return {std::abs(mf[b](i, j, k) - (rho_l * l + rho_g * (uf[b](i, j, k) - l)))};
-                        });
-                    corrected_err = std::max(corrected_err, err / rho_l);
-                }
+            // The corrective velocity: with vel_face, on the one set of cuts without it, and area-weighted
+            copy(corrected, sep);
+            copy(corrected_cuts, cuts);
+            for (MFIter mfi(F); mfi.isValid(); ++mfi) {
+                const Box& bx = mfi.validbox();
+                auto const& Fa = F.const_array(mfi);
+                auto const& va = vel.const_array(mfi);
+                auto const rl = pd_l.const_array(mfi);
+                auto const rg = pd_g.const_array(mfi);
+                PLIC::CorrectiveFluxes(bx, PLIC_FACES(corrected.flux, array), PLIC_FACES(sep.face, const_array), Fa,
+                                       PLIC_FACES(um, const_array), PLIC_FACES(uflux, const_array), geom);
+                PLIC::CorrectiveMassMomentumFluxes(bx, PLIC_FACES(corrected.mflux, array),
+                                                   PLIC_FACES(corrected.pflux, array),
+                                                   PLIC_FACES(sep.face, const_array), Fa, va,
+                                                   PLIC_FACES(vface, const_array), PLIC_FACES(um, const_array),
+                                                   PLIC_FACES(uflux, const_array), geom, rl, rg);
+                PLIC::CorrectiveFluxes(bx, PLIC_FACES(corrected_cuts.flux, array),
+                                       PLIC_FACES(cuts.face, const_array), Fa, PLIC_FACES(um, const_array),
+                                       PLIC_FACES(uflux, const_array), geom);
+                PLIC::CorrectiveMassMomentumFluxes(bx, PLIC_FACES(corrected_cuts.mflux, array),
+                                                   PLIC_FACES(corrected_cuts.pflux, array),
+                                                   PLIC_FACES(cuts.face, const_array), Fa, va,
+                                                   AMREX_D_DECL(no_vface, no_vface, no_vface),
+                                                   PLIC_FACES(um, const_array), PLIC_FACES(uflux, const_array),
+                                                   geom, rl, rg);
+                PLIC::CorrectiveFluxes(bx, PLIC_FACES(aw.flux, array), PLIC_FACES(aw.face, const_array), Fa,
+                                       PLIC_FACES(um, const_array), PLIC_FACES(uflux, const_array), geom, true);
+                PLIC::CorrectiveMassMomentumFluxes(bx, PLIC_FACES(aw.mflux, array), PLIC_FACES(aw.pflux, array),
+                                                   PLIC_FACES(aw.face, const_array), Fa, va,
+                                                   PLIC_FACES(vface, const_array), PLIC_FACES(um, const_array),
+                                                   PLIC_FACES(uflux, const_array), geom, rl, rg, true);
+            }
+            Gpu::streamSynchronize();
+
+            // Where u_flux differs from umac, the mass flux carries the liquid of the corrected volume
+            // fraction flux and the rest of u_flux in gas, at the densities of the upwind cell of
+            // u_flux (on every face with values, where the cuts give the same), and the momentum flux
+            // is the mass flux times vel_face where u_flux has the sign of umac, and times the velocity
+            // of the upwind cell of u_flux otherwise, to the bit. Elsewhere the fluxes are left as
+            // they are. The area-weighted fluxes are these times the face area.
+            for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+                auto const& fl = corrected.flux[d].const_arrays();
+                auto const& fc = corrected.face[d].const_arrays();
+                auto const& mf = corrected.mflux[d].const_arrays();
+                auto const& pf = corrected.pflux[d].const_arrays();
+                auto const& pf0 = sep.pflux[d].const_arrays();
+                auto const& afl = aw.flux[d].const_arrays();
+                auto const& afc = aw.face[d].const_arrays();
+                auto const& amf = aw.mflux[d].const_arrays();
+                auto const& apf = aw.pflux[d].const_arrays();
+                auto const& uf = uflux[d].const_arrays();
+                auto const& u0 = um[d].const_arrays();
+                auto const& vf = vface[d].const_arrays();
+                auto const& va = vel.const_arrays();
+                auto const& rl = rl_field.const_arrays();
+                auto const& rg = rg_field.const_arrays();
+                const Real A = area[d];
+                const Real us = umax;
+                const Real rs = rho_l;
+                const bool only_corrected = fields;
+                const auto errs = ParReduce(TypeList<ReduceOpMax, ReduceOpMax, ReduceOpMax>{},
+                                            TypeList<Real, Real, Real>{}, corrected.flux[d], IntVect(0),
+                    [=] AMREX_GPU_DEVICE (int b, int i, int j, int k) -> GpuTuple<Real, Real, Real> {
+                        amrex::ignore_unused(k); // 2D
+                        const IntVect iv(AMREX_D_DECL(i, j, k));
+                        const Real u = uf[b](iv);
+                        const bool corr = (u != u0[b](iv));
+                        IntVect up = iv;
+                        if (u >= 0.0_rt) { up[d] -= 1; }
+                        const Real l = fl[b](iv);
+                        Real mass_err = 0.0_rt;
+                        if (corr || !only_corrected) {
+                            mass_err = nan_as_max(std::abs(mf[b](iv) - (rl[b](up) * l + rg[b](up) * (u - l))));
+                        }
+                        Real mom_diff = 0.0_rt;
+                        Real aw_e = amrex::max(nan_as_max(std::abs(afl[b](iv) / A - l) / us),
+                                               nan_as_max(std::abs(afc[b](iv) - fc[b](iv))),
+                                               nan_as_max(std::abs(amf[b](iv) / A - mf[b](iv)) / (rs * us)));
+                        for (int c = 0; c < AMREX_SPACEDIM; ++c) {
+                            Real ref = pf0[b](iv, c);
+                            if (corr) {
+                                ref = mf[b](iv) * ((u0[b](iv) * u > 0.0_rt) ? vf[b](iv, c) : va[b](up, c));
+                            }
+                            mom_diff = amrex::max(mom_diff, nan_as_max(std::abs(pf[b](iv, c) - ref)));
+                            aw_e = amrex::max(aw_e, nan_as_max(std::abs(apf[b](iv, c) / A - pf[b](iv, c)) / (rs * us * us)));
+                        }
+                        return {mass_err, mom_diff, aw_e};
+                    });
+                corrected_err = std::max(corrected_err, amrex::get<0>(errs) / rho_l);
+                corrected_mom_diff = std::max(corrected_mom_diff, amrex::get<1>(errs));
+                aw_err = std::max(aw_err, amrex::get<2>(errs));
             }
             if (!fields) {
                 field_diff = std::max(field_diff, max_diff(sep, uniform_fields, false));
@@ -311,11 +431,19 @@ void check_momentum ()
             for (MFIter mfi(F); mfi.isValid(); ++mfi) {
                 PLIC::FarFieldMomentumFluxes(mfi.validbox(), PLIC_FACES(cuts.pflux, array),
                                              PLIC_FACES(cuts.mflux, const_array), PLIC_FACES(vface, const_array));
+                PLIC::FarFieldMomentumFluxes(mfi.validbox(), PLIC_FACES(corrected_cuts.pflux, array),
+                                             PLIC_FACES(corrected_cuts.mflux, const_array),
+                                             PLIC_FACES(vface, const_array));
             }
             Gpu::streamSynchronize();
             two_stage_diff = std::max(two_stage_diff, max_diff(sep, cuts, true));
+            corrected_two_stage_diff = std::max(corrected_two_stage_diff, max_diff(corrected, corrected_cuts, true));
             F.FillBoundary(geom.periodicity());
             vel.FillBoundary(geom.periodicity());
+            if (walls) {
+                extrapolate_beyond_domain(F, geom);
+                extrapolate_beyond_domain(vel, geom);
+            }
 
             // With the values, the density from the mass fluxes is the mixture density of the new F
             if (fields) { continue; }
@@ -329,19 +457,34 @@ void check_momentum ()
         }
         ParallelDescriptor::ReduceRealMax(rho_err);
         ParallelDescriptor::ReduceRealMax(corrected_err);
+        ParallelDescriptor::ReduceRealMax(corrected_mom_diff);
+        ParallelDescriptor::ReduceRealMax(aw_err);
 
-        Print() << (uniform ? "  uniform flow" : "  vortex flow") << ", density ratio 1000, "
-                << (fields ? "phase densities varying fields, " : "") << nsteps << " steps\n";
+        Print() << (uniform ? "  uniform flow" : "  vortex flow") << (walls ? " in a box with walls" : "")
+                << ", density ratio 1000, " << (fields ? "phase densities varying fields, " : "") << nsteps
+                << " steps\n";
         if (!fields) {
             Print() << "    largest |rho - mixture(F)| / rho_l " << rho_err << "\n";
             check(rho_err < 100.0_rt * roundoff_tol, "the mass fluxes give the mixture density of the new F");
             Print() << "    largest difference of the fluxes from uniform phase density fields " << field_diff << "\n";
             check(field_diff == 0.0_rt, "uniform phase density fields give the fluxes of the values, to the bit");
-            Print() << "    largest |mflux - mixture of the flux| / rho_l with a corrective velocity "
-                    << corrected_err << "\n";
-            check(corrected_err < 100.0_rt * roundoff_tol,
-                  "with a corrective velocity, the mass fluxes carry the corrected volume fraction fluxes");
         }
+        Print() << "    largest |mflux - mixture of the flux| / rho_l with a corrective velocity "
+                << corrected_err << "\n";
+        check(corrected_err < 100.0_rt * roundoff_tol,
+              "with a corrective velocity, the mass fluxes carry the corrected volume fraction fluxes");
+        Print() << "    largest difference of the corrected momentum fluxes from the mass flux times the "
+                   "velocity of its upwind cell " << corrected_mom_diff << "\n";
+        check(corrected_mom_diff == 0.0_rt,
+              "with a corrective velocity, the momentum moves with the velocity of the cell its mass comes from");
+        Print() << "    largest difference of the corrected fluxes from one set of cuts without vel_face "
+                << corrected_two_stage_diff << "\n";
+        check(corrected_two_stage_diff == 0.0_rt,
+              "corrected without vel_face and completed by FarFieldMomentumFluxes, the fluxes are those "
+              "with vel_face, to the bit");
+        Print() << "    largest relative difference of the area-weighted fluxes from the fluxes times the area "
+                << aw_err << "\n";
+        check(aw_err < 100.0_rt * roundoff_tol, "the area-weighted fluxes are the fluxes times the face area");
         Print() << "    largest difference of the fluxes from one set of cuts " << two_stage_diff << "\n";
         check(two_stage_diff == 0.0_rt, "one set of cuts gives the fluxes of the separate calls, to the bit");
         Print() << "    largest difference of the fluxes from one call " << one_call_diff << "\n";
@@ -353,8 +496,6 @@ void check_momentum ()
         }
         // The change of the total momentum, relative to the momentum of one cell of liquid at the
         // largest speed, so that a leak through a single face would fail
-        Real umax = 0.0_rt;
-        for (int c = 0; c < AMREX_SPACEDIM; ++c) { umax = max(umax, vel0.norminf(c)); }
         Real dm_rel = 0.0_rt;
         for (int c = 0; c < AMREX_SPACEDIM; ++c) {
             dm_rel = max(dm_rel, std::abs(mom.sum(c) - mom0[c]) / (rho_l * umax));

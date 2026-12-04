@@ -216,8 +216,11 @@ fraction fluxes, and the mass and momentum fluxes must follow, or :math:`\rho^{n
 mixture density of :math:`F^{n+1}` on those faces. ``PLIC::CorrectiveMassMomentumFluxes`` does that,
 with the same ``umac`` and ``u_flux``: the mass flux is
 :math:`(\rho_l f_e + \rho_g (1 - f_e))\, u_{flux}`, with :math:`f_e` the liquid fraction of
-``PLIC::CorrectiveFluxes`` and the phase densities of the upwind cell of ``u_flux``, and the momentum
-flux is the mass flux times ``vel_face``.
+``PLIC::CorrectiveFluxes`` and the phase densities of the upwind cell of ``u_flux``. The momentum
+flux is the mass flux times the velocity of the cell that mass comes from: ``vel_face`` where
+``u_flux`` has the sign of ``umac``, which ``vel_face`` is upwinded by, and otherwise the cell
+velocity ``vel`` of the upwind cell of ``u_flux``. It reads :math:`F^n`, so call it, like
+``PLIC::CorrectiveFluxes``, before :math:`F` is updated.
 
 Called separately, the two functions cut the flux volumes twice, and the cuts are most of their cost.
 They depend only on :math:`F^n`, the face velocities and :math:`\Delta t`, so an overload of
@@ -241,7 +244,14 @@ The first call marks the momentum fluxes of the faces away from the interface wi
 ``PLIC::far_field_mark``, a quiet NaN, and ``FarFieldMomentumFluxes`` fills the marked faces, so
 the solver may update :math:`F` in place in between. The fluxes are then those of the two separate
 calls, to the bit. Call it on the same boxes as the first: a face left marked carries the NaN into
-the momentum update.
+the momentum update. With a corrective velocity, call ``PLIC::CorrectiveMassMomentumFluxes`` between
+the two, before :math:`F` is updated, with empty Array4s for ``vel_face``: it marks the corrected
+faces that need ``vel_face`` likewise, and ``FarFieldMomentumFluxes`` fills them from their corrected
+mass fluxes.
+
+``FarFieldMomentumFluxes`` takes any NaN in the first component of a momentum flux for the mark. A NaN
+computed near the interface, from unfilled ghost cells of ``vel`` for instance, is then overwritten
+rather than reaching the momentum update; a debug build asserts that there is none.
 
 Each phase density is a value or a field, as for ``PLIC::SharpFaceDensity``: pass
 ``PhaseDensity::const_array(mfi)``. A field needs one filled ghost layer. A flux volume then carries

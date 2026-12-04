@@ -129,6 +129,9 @@ struct FaceFluxes
                                                  mm.rho_l, mm.rho_g, m, p);
                 mm.mf(iv) = to_flux * m;
                 for (int n = 0; n < AMREX_SPACEDIM; ++n) {
+                    // A NaN here, from unfilled ghost cells of vel for instance, would be taken for
+                    // far_field_mark and overwritten by FarFieldMomentumFluxes
+                    AMREX_ASSERT(!amrex::isnan(p[n]));
                     mm.pf(iv, n) = to_flux * p[n];
                 }
             } else {
@@ -621,6 +624,7 @@ CorrectiveMassMomentumFluxes (amrex::Box const& bx,
                                            amrex::Array4<amrex::Real const> const& face_y,
                                            amrex::Array4<amrex::Real const> const& face_z),
                               amrex::Array4<amrex::Real const> const& F,
+                              amrex::Array4<amrex::Real const> const& vel,
                               AMREX_D_DECL(amrex::Array4<amrex::Real const> const& vel_face_x,
                                            amrex::Array4<amrex::Real const> const& vel_face_y,
                                            amrex::Array4<amrex::Real const> const& vel_face_z),
@@ -639,24 +643,28 @@ CorrectiveMassMomentumFluxes (amrex::Box const& bx,
     const detail::FaceArrays pflux{AMREX_D_DECL(pflux_x, pflux_y, pflux_z)};
     const detail::ConstFaceArrays face{AMREX_D_DECL(face_x, face_y, face_z)};
     const detail::ConstFaceArrays vface{AMREX_D_DECL(vel_face_x, vel_face_y, vel_face_z)};
-    const detail::ConstFaceArrays vel{AMREX_D_DECL(umac, vmac, wmac)};
+    const detail::ConstFaceArrays mac{AMREX_D_DECL(umac, vmac, wmac)};
     const detail::ConstFaceArrays corr{AMREX_D_DECL(uflux, vflux, wflux)};
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(vel && amrex::Box(vel).contains(amrex::grow(bx, 1)) &&
+                                     vel.nComp() >= AMREX_SPACEDIM,
+                                     "PLIC: CorrectiveMassMomentumFluxes needs vel with AMREX_SPACEDIM components "
+                                     "and one filled ghost layer");
     for (auto const* rho : {&rho_l, &rho_g}) {
         AMREX_ALWAYS_ASSERT_WITH_MESSAGE(!rho->field || amrex::Box(rho->field).contains(amrex::grow(bx, 1)),
                                          "PLIC: a phase density field needs one filled ghost layer");
     }
     for (int d = 0; d < AMREX_SPACEDIM; ++d) {
         // The same arrays: every face keeps its flux, as in CorrectiveFluxes
-        if (corr[d].dataPtr() == vel[d].dataPtr()) { continue; }
+        if (corr[d].dataPtr() == mac[d].dataPtr()) { continue; }
         AMREX_ALWAYS_ASSERT_WITH_MESSAGE(detail::HoldsFaces(mflux[d], bx, d) &&
                                          detail::HoldsFaces(pflux[d], bx, d, AMREX_SPACEDIM) &&
                                          detail::HoldsFaces(face[d], bx, d) &&
-                                         detail::HoldsFaces(vface[d], bx, d, AMREX_SPACEDIM) &&
-                                         detail::HoldsFaces(vel[d], bx, d) &&
+                                         (!vface[d] || detail::HoldsFaces(vface[d], bx, d, AMREX_SPACEDIM)) &&
+                                         detail::HoldsFaces(mac[d], bx, d) &&
                                          detail::HoldsFaces(corr[d], bx, d),
                                          "PLIC: CorrectiveMassMomentumFluxes needs mflux, pflux (AMREX_SPACEDIM "
-                                         "components), the edge states, vel_face (AMREX_SPACEDIM components), "
-                                         "umac and u_flux on the faces of bx");
+                                         "components), the edge states, umac and u_flux on the faces of bx, and "
+                                         "vel_face, if given, with AMREX_SPACEDIM components");
         AMREX_ALWAYS_ASSERT_WITH_MESSAGE(amrex::Box(F).contains(amrex::grow(bx, d, 1)),
                                          "PLIC: CorrectiveMassMomentumFluxes needs F with one filled ghost cell");
         const amrex::Real area = detail::FaceArea(geom, d, fluxes_are_area_weighted);
@@ -664,7 +672,7 @@ CorrectiveMassMomentumFluxes (amrex::Box const& bx,
         amrex::Array4<amrex::Real> const pf = pflux[d];
         amrex::Array4<amrex::Real const> const fc = face[d];
         amrex::Array4<amrex::Real const> const vf = vface[d];
-        amrex::Array4<amrex::Real const> const um = vel[d];
+        amrex::Array4<amrex::Real const> const um = mac[d];
         amrex::Array4<amrex::Real const> const uf = corr[d];
         const PhaseDensityArray rl = rho_l;
         const PhaseDensityArray rg = rho_g;
@@ -676,11 +684,20 @@ CorrectiveMassMomentumFluxes (amrex::Box const& bx,
                 // The liquid of CorrectiveFluxes, and the rest of u in gas, at the densities of the
                 // upwind cell of u, so that rho stays the mixture density of F
                 const amrex::Real fe = corrective_fraction(fc, F, iv, d, um(iv), u);
-                const auto up = upwind_cell(iv, d, u).dim3();
-                const amrex::Real m = (rl(up.x, up.y, up.z) * fe + rg(up.x, up.y, up.z) * (1.0_rt - fe)) * u * area;
+                const amrex::IntVect up = upwind_cell(iv, d, u);
+                const auto u3 = up.dim3();
+                const amrex::Real m = (rl(u3.x, u3.y, u3.z) * fe + rg(u3.x, u3.y, u3.z) * (1.0_rt - fe)) * u * area;
                 mf(iv) = m;
-                for (int n = 0; n < AMREX_SPACEDIM; ++n) {
-                    pf(iv, n) = m * vf(iv, n);
+                if (um(iv) * u > 0.0_rt) {
+                    // The upwind cell of umac, which vel_face was upwinded by, is that of u
+                    for (int n = 0; n < AMREX_SPACEDIM; ++n) {
+                        pf(iv, n) = vf ? m * vf(iv, n) : far_field_mark;
+                    }
+                } else {
+                    // Reversed, or no flow in umac: the velocity of the cell the mass comes from
+                    for (int n = 0; n < AMREX_SPACEDIM; ++n) {
+                        pf(iv, n) = m * vel(up, n);
+                    }
                 }
             }
         });

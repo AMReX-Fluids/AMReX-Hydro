@@ -810,7 +810,10 @@ struct PhaseMean {
  * With constant densities, as values or uniform fields, the means are the densities themselves, and
  * the density from the mass fluxes is the mixture density of the new F. The momentum is the mass
  * times the mean velocity of the pieces, weighted by their mass and held within the velocities of
- * the cells they lie in, or the upwind velocity without a volume to take a mean of.
+ * the cells they lie in, or the upwind velocity without a piece of mass to take a mean of. The mean
+ * is taken whatever the net volume of the pieces: where shear folds the flux volume onto itself,
+ * liquid one way and gas the other can carry a large net mass through a face of tiny Courant number,
+ * whose sign then says little about where that mass comes from.
  *
  * \param vel    cell-centered velocity at t^n, AMREX_SPACEDIM components
  * \param bx     cells where F, plane, vel and the density fields are valid
@@ -870,8 +873,8 @@ face_mass_momentum_flux(const int i,
     mass = liq.mean(rls(u3.x, u3.y, u3.z)) * liquid +
            gas.mean(rgs(u3.x, u3.y, u3.z)) * (courant - liquid);
     // The mass times the mean velocity of the pieces, so that a uniform velocity stays uniform
-    // whatever the densities of the pieces
-    if (std::abs(volume) > apex_tol && piece_mass != 0.0_rt) {
+    // whatever the densities of the pieces. The clamp bounds the mean however small piece_mass is.
+    if (piece_mass != 0.0_rt) {
         for (int d = 0; d < AMREX_SPACEDIM; ++d) {
             mom[d] = mass * amrex::Clamp(mom[d] / piece_mass, vmin[d], vmax[d]);
         }
