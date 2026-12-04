@@ -428,6 +428,11 @@ struct PhaseDensityArray
         return field ? field(i, j, k) : value;
     }
 
+    AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE amrex::Real operator() (amrex::IntVect const& iv) const noexcept
+    {
+        return field ? field(iv) : value;
+    }
+
     amrex::Real value = 0.0;
     amrex::Array4<amrex::Real const> field;
 };

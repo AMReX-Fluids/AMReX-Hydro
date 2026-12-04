@@ -316,12 +316,7 @@ public:
     {
         auto const& F = m_F[lev].const_arrays();
         for (int d = 0; d < AMREX_SPACEDIM; ++d) {
-            Real area = 1.0_rt;
-            if (area_weighted) {
-                for (int t = 0; t < AMREX_SPACEDIM; ++t) {
-                    if (t != d) { area *= Geom(lev).CellSize(t); }
-                }
-            }
+            const Real area = area_weighted ? face_area(Geom(lev), d) : 1.0_rt;
             auto const& ex = expected[d].arrays();
             auto const& ge = geometric[d].const_arrays();
             auto const& ed = fc[d].const_arrays();

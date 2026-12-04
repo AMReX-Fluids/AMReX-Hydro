@@ -631,9 +631,9 @@ struct NoPieceVisit {
 
 /**
  * \brief Liquid volume in the flux volume of the low face of cell (i,j,k) in direction dir, per
- *        cell volume. With Pieces, it also calls visit(liquid, gas, ci, cj, ck) with the signed
- *        liquid and gas volumes of each piece of it lying in cell (ci,cj,ck); without, a flux volume
- *        in pure cells is not cut.
+ *        cell volume. With a visit other than NoPieceVisit, it also calls visit(liquid, gas, ci, cj,
+ *        ck) with the signed liquid and gas volumes of each piece of it lying in cell (ci,cj,ck);
+ *        without, a flux volume in pure cells is not cut.
  *
  * Where the flux volume falls short of the Courant number (see flux_volume), the liquid is its
  * liquid fraction times the Courant number, so that a face in liquid only carries the Courant number,
@@ -641,10 +641,9 @@ struct NoPieceVisit {
  * fraction of, the fraction is F of the upwind cell.
  *
  * \param bx     cells where F and plane are valid
- * \param volume output: the signed volume of the pieces (0 without Pieces in pure cells)
  * \return signed liquid volume crossing the face
  */
-template <bool Pieces, typename Visit>
+template <typename Visit>
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE amrex::Real
 flux_volume_liquid(const int i,
                    const int j,
@@ -655,11 +654,11 @@ flux_volume_liquid(const int i,
                    amrex::Array4<amrex::Real const> const& plane,
                    amrex::Array4<amrex::Real const> const& disp,
                    const amrex::Box& bx,
-                   Visit const& visit,
-                   amrex::Real& volume) noexcept {
+                   Visit const& visit) noexcept {
+    constexpr bool Pieces = !std::is_same_v<Visit, NoPieceVisit>;
     FluxVolume fv;
     flux_volume(i, j, k, dir, courant, disp, fv);
-    volume = 0.0_rt;
+    amrex::Real volume = 0.0_rt;
     // All in one phase: no cuts needed, unless the pieces are asked for
     bool pure_is_liquid = false;
     const bool pure = pure_flux_volume(fv, F, bx, pure_is_liquid);
@@ -735,7 +734,7 @@ shift_origin(PhaseDensityArray const& d, const int di, const int dj, const int d
  * \brief flux_volume_liquid of the low face of cell (i,j,k), in coordinates relative to the face,
  *        whose origin the pieces given to visit are relative to as well.
  */
-template <bool Pieces, typename Visit>
+template <typename Visit>
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE amrex::Real
 face_flux_volume(const int i,
                  const int j,
@@ -746,12 +745,10 @@ face_flux_volume(const int i,
                  amrex::Array4<amrex::Real const> const& plane,
                  amrex::Array4<amrex::Real const> const& disp,
                  const amrex::Box& bx,
-                 Visit const& visit,
-                 amrex::Real& volume) noexcept {
+                 Visit const& visit) noexcept {
     const amrex::IntVect iv(AMREX_D_DECL(i, j, k));
-    return flux_volume_liquid<Pieces>(0, 0, 0, dir, courant, shift_origin(F, i, j, k),
-                                      shift_origin(plane, i, j, k), shift_origin(disp, i, j, k),
-                                      amrex::shift(bx, -iv), visit, volume);
+    return flux_volume_liquid(0, 0, 0, dir, courant, shift_origin(F, i, j, k), shift_origin(plane, i, j, k),
+                              shift_origin(disp, i, j, k), amrex::shift(bx, -iv), visit);
 }
 
 /**
@@ -771,8 +768,7 @@ face_liquid_flux(const int i,
                  amrex::Array4<amrex::Real const> const& plane,
                  amrex::Array4<amrex::Real const> const& disp,
                  const amrex::Box& bx) noexcept {
-    amrex::Real volume = 0.0_rt;
-    return face_flux_volume<false>(i, j, k, dir, courant, F, plane, disp, bx, NoPieceVisit{}, volume);
+    return face_flux_volume(i, j, k, dir, courant, F, plane, disp, bx, NoPieceVisit{});
 }
 
 //! The mean density of one phase over the pieces of a flux volume, weighted by their signed volume
@@ -855,8 +851,7 @@ face_mass_momentum_flux(const int i,
         vmin[n] = std::numeric_limits<amrex::Real>::max();
         vmax[n] = std::numeric_limits<amrex::Real>::lowest();
     }
-    amrex::Real volume = 0.0_rt;
-    const amrex::Real liquid = face_flux_volume<true>(
+    const amrex::Real liquid = face_flux_volume(
         i, j, k, dir, courant, F, plane, disp, bx,
         [&](const amrex::Real l, const amrex::Real g, int ci, int cj, int ck) noexcept {
             const amrex::Real rl = rls(ci, cj, ck);
@@ -873,28 +868,19 @@ face_mass_momentum_flux(const int i,
                 vmin[d] = amrex::min(vmin[d], v);
                 vmax[d] = amrex::max(vmax[d], v);
             }
-        },
-        volume);
+        });
     const amrex::IntVect up = upwind_cell(amrex::IntVect(0), dir, courant);
-    const auto u3 = up.dim3();
-    mass = liq.mean(rls(u3.x, u3.y, u3.z)) * liquid +
-           gas.mean(rgs(u3.x, u3.y, u3.z)) * (courant - liquid);
+    mass = liq.mean(rls(up)) * liquid + gas.mean(rgs(up)) * (courant - liquid);
     // The mass times the mean velocity of the pieces, so that a uniform velocity stays uniform
     // whatever the densities of the pieces: weighted by their signed masses, or by their absolute
-    // masses where the signed ones cancel to round-off. The clamp keeps the mean within the
-    // velocities of the pieces, and a uniform velocity exact.
-    if (std::abs(piece_mass) > apex_tol * gross_mass) {
-        for (int d = 0; d < AMREX_SPACEDIM; ++d) {
-            mom[d] = mass * amrex::Clamp(mom[d] / piece_mass, vmin[d], vmax[d]);
-        }
-    } else if (gross_mass > 0.0_rt) {
-        for (int d = 0; d < AMREX_SPACEDIM; ++d) {
-            mom[d] = mass * amrex::Clamp(gross_mom[d] / gross_mass, vmin[d], vmax[d]);
-        }
-    } else {
-        for (int d = 0; d < AMREX_SPACEDIM; ++d) {
-            mom[d] = mass * vs(up, d);
-        }
+    // masses where the signed ones cancel to round-off, held within the velocities of the pieces,
+    // which keeps a uniform velocity exact. Without a piece of mass, the upwind velocity.
+    const bool signed_mean = std::abs(piece_mass) > apex_tol * gross_mass;
+    for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+        const amrex::Real v = signed_mean          ? amrex::Clamp(mom[d] / piece_mass, vmin[d], vmax[d])
+                              : gross_mass > 0.0_rt ? amrex::Clamp(gross_mom[d] / gross_mass, vmin[d], vmax[d])
+                                                    : vs(up, d);
+        mom[d] = mass * v;
     }
     return liquid;
 }

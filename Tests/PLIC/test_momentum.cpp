@@ -5,6 +5,7 @@
 
 #include <PLICTestUtils.H>
 
+#include <AMReX_BCUtil.H>
 #include <AMReX_MultiFabUtil.H>
 #include <AMReX_Print.H>
 
@@ -86,28 +87,6 @@ void copy (FaceSet& dst, FaceSet const& src)
     }
 }
 
-// Beyond the domain faces, a ghost cell takes the value of the nearest cell of the domain, as
-// first-order extrapolation by a solver gives. After FillBoundary, which fills those it reads.
-void extrapolate_beyond_domain (MultiFab& mf, Geometry const& geom)
-{
-    const Box domain = geom.Domain();
-    const int nc = mf.nComp();
-    for (MFIter mfi(mf); mfi.isValid(); ++mfi) {
-        auto const& a = mf.array(mfi);
-        ParallelFor(mfi.fabbox(), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
-            amrex::ignore_unused(k); // 2D
-            const IntVect iv(AMREX_D_DECL(i, j, k));
-            if (domain.contains(iv)) { return; }
-            IntVect in;
-            for (int d = 0; d < AMREX_SPACEDIM; ++d) {
-                in[d] = amrex::Clamp(iv[d], domain.smallEnd(d), domain.bigEnd(d));
-            }
-            for (int c = 0; c < nc; ++c) { a(iv, c) = a(in, c); }
-        });
-    }
-    Gpu::streamSynchronize();
-}
-
 } // namespace
 
 // A drop in a uniform and in a vortex flow, with a density ratio of 1000, on one periodic level of
@@ -124,23 +103,24 @@ void check_momentum ()
     const Real dt = 0.25_rt / static_cast<Real>(n);
     const int nsteps = 8;
 
-    for (int test_case = 0; test_case < 5; ++test_case) {
-        const bool uniform = (test_case == 0 || test_case == 2);
-        const bool fields = (test_case == 2 || test_case == 3);
-        const bool walls = (test_case == 4);
+    struct Case { bool uniform, fields, walls; };
+    constexpr Case cases[] = {{true, false, false}, {false, false, false}, {true, true, false},
+                              {false, true, false}, {false, false, true}};
+    for (Case const& tc : cases) {
+        const bool uniform = tc.uniform;
+        const bool fields = tc.fields;
+        const bool walls = tc.walls;
         const Geometry geom = unit_geometry(n, IntVect(walls ? 0 : 1));
         BoxArray ba(geom.Domain());
         ba.maxSize(16);
         const DistributionMapping dm(ba);
         const auto dxinv = geom.InvCellSizeArray();
-        // The face areas, for the area-weighted fluxes
-        Array<Real, AMREX_SPACEDIM> area{};
-        for (int d = 0; d < AMREX_SPACEDIM; ++d) {
-            area[d] = 1.0_rt;
-            for (int t = 0; t < AMREX_SPACEDIM; ++t) {
-                if (t != d) { area[d] *= geom.CellSize(t); }
-            }
-        }
+        // The ghost cells: across boxes and periodic faces, and beyond walls by first-order
+        // extrapolation, as a solver would fill them
+        auto fill_ghosts = [&] (MultiFab& mf) {
+            mf.FillBoundary(geom.periodicity());
+            if (walls) { FillDomainBoundary(mf, geom, Vector<BCRec>(mf.nComp(), uniform_bc(BCType::foextrap))); }
+        };
         ProbParm prob;
         prob.type = uniform ? Prob::Translate : Prob::Vortex;
         prob.center = {AMREX_D_DECL(0.5_rt, 0.5_rt, 0.5_rt)};
@@ -152,8 +132,7 @@ void check_momentum ()
             Fm[b](i, j, k) = initial_fraction(i, j, k, geomdata, prob);
         });
         Gpu::streamSynchronize();
-        F.FillBoundary(geom.periodicity());
-        if (walls) { extrapolate_beyond_domain(F, geom); }
+        fill_ghosts(F);
 
         // The phase density fields: varying, or uniform at the values, which must give the fluxes of
         // the values to the bit
@@ -210,8 +189,7 @@ void check_momentum ()
         // The velocity, density and momentum at the start
         MultiFab vel(ba, dm, AMREX_SPACEDIM, 1);
         average_face_to_cellcenter(vel, 0, GetArrOfConstPtrs(um));
-        vel.FillBoundary(geom.periodicity());
-        if (walls) { extrapolate_beyond_domain(vel, geom); }
+        fill_ghosts(vel);
         MultiFab vel0(ba, dm, AMREX_SPACEDIM, 0);
         MultiFab::Copy(vel0, vel, 0, 0, AMREX_SPACEDIM, 0);
         MultiFab rho(ba, dm, 1, 0);
@@ -353,7 +331,7 @@ void check_momentum ()
                 auto const& va = vel.const_arrays();
                 auto const& rl = rl_field.const_arrays();
                 auto const& rg = rg_field.const_arrays();
-                const Real A = area[d];
+                const Real A = face_area(geom, d);
                 const Real us = umax;
                 const Real rs = rho_l;
                 const bool only_corrected = fields;
@@ -438,12 +416,8 @@ void check_momentum ()
             Gpu::streamSynchronize();
             two_stage_diff = std::max(two_stage_diff, max_diff(sep, cuts, true));
             corrected_two_stage_diff = std::max(corrected_two_stage_diff, max_diff(corrected, corrected_cuts, true));
-            F.FillBoundary(geom.periodicity());
-            vel.FillBoundary(geom.periodicity());
-            if (walls) {
-                extrapolate_beyond_domain(F, geom);
-                extrapolate_beyond_domain(vel, geom);
-            }
+            fill_ghosts(F);
+            fill_ghosts(vel);
 
             // With the values, the density from the mass fluxes is the mixture density of the new F
             if (fields) { continue; }

@@ -143,9 +143,7 @@ struct FaceFluxes
             const bool in_liquid = F(up) > 0.5_rt;
             liquid = in_liquid ? courant : 0.0_rt;
             if constexpr (MassMomentum) {
-                const auto u3 = up.dim3();
-                const amrex::Real m =
-                    to_flux * (in_liquid ? mm.rho_l(u3.x, u3.y, u3.z) : mm.rho_g(u3.x, u3.y, u3.z)) * courant;
+                const amrex::Real m = to_flux * (in_liquid ? mm.rho_l(up) : mm.rho_g(up)) * courant;
                 mm.mf(iv) = m;
                 for (int n = 0; n < AMREX_SPACEDIM; ++n) {
                     mm.pf(iv, n) = mm.vf ? m * mm.vf(iv, n) : far_field_mark;
@@ -325,10 +323,9 @@ void CheckFluxInputs (amrex::Box const& bx, FaceArrays const& flux, FaceArrays c
     }
 }
 
-// What the mass and momentum fluxes need besides
-void CheckMassMomentumInputs (amrex::Box const& bx, FaceArrays const& mflux, FaceArrays const& pflux,
-                              amrex::Array4<amrex::Real const> const& vel, ConstFaceArrays const& vel_face,
-                              PhaseDensityArray const& rho_l, PhaseDensityArray const& rho_g)
+// The cell-centered inputs of the mass and momentum fluxes
+void CheckCellInputs (amrex::Box const& bx, amrex::Array4<amrex::Real const> const& vel,
+                      PhaseDensityArray const& rho_l, PhaseDensityArray const& rho_g)
 {
     AMREX_ALWAYS_ASSERT_WITH_MESSAGE(vel && amrex::Box(vel).contains(amrex::grow(bx, 1)) &&
                                      vel.nComp() >= AMREX_SPACEDIM,
@@ -337,6 +334,14 @@ void CheckMassMomentumInputs (amrex::Box const& bx, FaceArrays const& mflux, Fac
         AMREX_ALWAYS_ASSERT_WITH_MESSAGE(!rho->field || amrex::Box(rho->field).contains(amrex::grow(bx, 1)),
                                          "PLIC: a phase density field needs one filled ghost layer");
     }
+}
+
+// What the mass and momentum fluxes need besides
+void CheckMassMomentumInputs (amrex::Box const& bx, FaceArrays const& mflux, FaceArrays const& pflux,
+                              amrex::Array4<amrex::Real const> const& vel, ConstFaceArrays const& vel_face,
+                              PhaseDensityArray const& rho_l, PhaseDensityArray const& rho_g)
+{
+    CheckCellInputs(bx, vel, rho_l, rho_g);
     for (int d = 0; d < AMREX_SPACEDIM; ++d) {
         AMREX_ALWAYS_ASSERT_WITH_MESSAGE(HoldsFaces(mflux[d], bx, d) && HoldsFaces(pflux[d], bx, d, AMREX_SPACEDIM),
                                          "PLIC: mflux needs 1 component, and pflux AMREX_SPACEDIM, on the faces of bx");
@@ -351,6 +356,45 @@ void RequireVelFace (ConstFaceArrays const& vel_face, char const* name)
     for (auto const& vf : vel_face) {
         AMREX_ALWAYS_ASSERT_WITH_MESSAGE(vf, (std::string(name) + ": vel_face is needed").c_str());
     }
+}
+
+// The fluxes of every entry point from one set of cuts: the volume fraction fluxes and edge states
+// with liquid, the mass and momentum fluxes with mass_momentum, after the checks of each
+void Fluxes (amrex::Box const& bx, FaceArrays const& flux, FaceArrays const& face, FaceArrays const& mflux,
+             FaceArrays const& pflux, amrex::Array4<amrex::Real const> const& F,
+             amrex::Array4<amrex::Real const> const& vel, ConstFaceArrays const& vel_face, ConstFaceArrays const& u,
+             amrex::Geometry const& geom, amrex::Real dt, PhaseDensityArray const& rho_l,
+             PhaseDensityArray const& rho_g, std::string const& reconstruction, bool fluxes_are_area_weighted,
+             bool check_courant, bool liquid, bool mass_momentum)
+{
+    amrex::GpuArray<amrex::Box, AMREX_SPACEDIM> vel_faces;
+    amrex::GpuArray<amrex::Real, AMREX_SPACEDIM> dtdx;
+    CheckStep(bx, F, u, geom, dt, reconstruction, vel_faces, dtdx, check_courant);
+    if (liquid) { CheckFluxInputs(bx, flux, face); }
+    if (mass_momentum) { CheckMassMomentumInputs(bx, mflux, pflux, vel, vel_face, rho_l, rho_g); }
+    dispatch_normal(reconstruction, [&] (auto normal) {
+        if (mass_momentum) {
+            FluxesImpl<decltype(normal), true>(bx, flux, face, mflux, pflux, F, vel, vel_face, u, geom, dt,
+                                               vel_faces, dtdx, rho_l, rho_g, fluxes_are_area_weighted);
+        } else {
+            FluxesImpl<decltype(normal), false>(bx, flux, face, mflux, pflux, F, vel, vel_face, u, geom, dt,
+                                                vel_faces, dtdx, rho_l, rho_g, fluxes_are_area_weighted);
+        }
+    });
+}
+
+// A direction of CorrectiveFluxes and CorrectiveMassMomentumFluxes: false where u_flux is the umac
+// array itself, so that every face keeps its flux, and otherwise checks what both read. An empty
+// Array4 fails too.
+bool CorrectsDirection (amrex::Box const& bx, int d, ConstFaceArrays const& umac, ConstFaceArrays const& u_flux,
+                        amrex::Array4<amrex::Real const> const& F, char const* name)
+{
+    if (u_flux[d].dataPtr() == umac[d].dataPtr()) { return false; }
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(HoldsFaces(umac[d], bx, d) && HoldsFaces(u_flux[d], bx, d),
+                                     (std::string(name) + ": umac and u_flux are needed on the faces of bx").c_str());
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(amrex::Box(F).contains(amrex::grow(bx, d, 1)),
+                                     (std::string(name) + ": F needs one filled ghost cell").c_str());
+    return true;
 }
 
 } // namespace
@@ -375,18 +419,9 @@ ComputeEdgeStateAndFluxes (amrex::Box const& bx,
                            bool check_courant)
 {
     BL_PROFILE("PLIC::ComputeEdgeStateAndFluxes()");
-    const detail::FaceArrays flux{AMREX_D_DECL(flux_x, flux_y, flux_z)};
-    const detail::FaceArrays face{AMREX_D_DECL(face_x, face_y, face_z)};
-    const detail::ConstFaceArrays u{AMREX_D_DECL(umac, vmac, wmac)};
-    amrex::GpuArray<amrex::Box, AMREX_SPACEDIM> vel_faces;
-    amrex::GpuArray<amrex::Real, AMREX_SPACEDIM> dtdx;
-    detail::CheckStep(bx, F, u, geom, dt, reconstruction, vel_faces, dtdx, check_courant);
-    detail::CheckFluxInputs(bx, flux, face);
-    dispatch_normal(reconstruction, [&] (auto normal) {
-        detail::FluxesImpl<decltype(normal), false>(bx, flux, face, detail::FaceArrays{}, detail::FaceArrays{}, F,
-                                                    {}, detail::ConstFaceArrays{}, u, geom, dt, vel_faces, dtdx,
-                                                    0.0_rt, 0.0_rt, fluxes_are_area_weighted);
-    });
+    detail::Fluxes(bx, {AMREX_D_DECL(flux_x, flux_y, flux_z)}, {AMREX_D_DECL(face_x, face_y, face_z)}, {}, {}, F, {},
+                   {}, {AMREX_D_DECL(umac, vmac, wmac)}, geom, dt, 0.0_rt, 0.0_rt, reconstruction,
+                   fluxes_are_area_weighted, check_courant, true, false);
 }
 
 void
@@ -415,20 +450,11 @@ ComputeEdgeStateAndFluxes (amrex::Box const& bx,
                            bool check_courant)
 {
     BL_PROFILE("PLIC::ComputeEdgeStateAndFluxes(mass,momentum)");
-    const detail::FaceArrays flux{AMREX_D_DECL(flux_x, flux_y, flux_z)};
-    const detail::FaceArrays face{AMREX_D_DECL(face_x, face_y, face_z)};
-    const detail::FaceArrays mflux{AMREX_D_DECL(mflux_x, mflux_y, mflux_z)};
-    const detail::FaceArrays pflux{AMREX_D_DECL(pflux_x, pflux_y, pflux_z)};
-    const detail::ConstFaceArrays u{AMREX_D_DECL(umac, vmac, wmac)};
-    amrex::GpuArray<amrex::Box, AMREX_SPACEDIM> vel_faces;
-    amrex::GpuArray<amrex::Real, AMREX_SPACEDIM> dtdx;
-    detail::CheckStep(bx, F, u, geom, dt, reconstruction, vel_faces, dtdx, check_courant);
-    detail::CheckFluxInputs(bx, flux, face);
-    detail::CheckMassMomentumInputs(bx, mflux, pflux, vel, detail::ConstFaceArrays{}, rho_l, rho_g);
-    dispatch_normal(reconstruction, [&] (auto normal) {
-        detail::FluxesImpl<decltype(normal), true>(bx, flux, face, mflux, pflux, F, vel, detail::ConstFaceArrays{},
-                                                   u, geom, dt, vel_faces, dtdx, rho_l, rho_g, fluxes_are_area_weighted);
-    });
+    // Without vel_face: the faces away from the interface are marked
+    detail::Fluxes(bx, {AMREX_D_DECL(flux_x, flux_y, flux_z)}, {AMREX_D_DECL(face_x, face_y, face_z)},
+                   {AMREX_D_DECL(mflux_x, mflux_y, mflux_z)}, {AMREX_D_DECL(pflux_x, pflux_y, pflux_z)}, F, vel, {},
+                   {AMREX_D_DECL(umac, vmac, wmac)}, geom, dt, rho_l, rho_g, reconstruction,
+                   fluxes_are_area_weighted, check_courant, true, true);
 }
 
 void
@@ -460,22 +486,12 @@ ComputeEdgeStateAndFluxes (amrex::Box const& bx,
                            bool check_courant)
 {
     BL_PROFILE("PLIC::ComputeEdgeStateAndFluxes(mass,momentum,vel_face)");
-    const detail::FaceArrays flux{AMREX_D_DECL(flux_x, flux_y, flux_z)};
-    const detail::FaceArrays face{AMREX_D_DECL(face_x, face_y, face_z)};
-    const detail::FaceArrays mflux{AMREX_D_DECL(mflux_x, mflux_y, mflux_z)};
-    const detail::FaceArrays pflux{AMREX_D_DECL(pflux_x, pflux_y, pflux_z)};
     const detail::ConstFaceArrays vface{AMREX_D_DECL(vel_face_x, vel_face_y, vel_face_z)};
-    const detail::ConstFaceArrays u{AMREX_D_DECL(umac, vmac, wmac)};
     detail::RequireVelFace(vface, "PLIC::ComputeEdgeStateAndFluxes");
-    amrex::GpuArray<amrex::Box, AMREX_SPACEDIM> vel_faces;
-    amrex::GpuArray<amrex::Real, AMREX_SPACEDIM> dtdx;
-    detail::CheckStep(bx, F, u, geom, dt, reconstruction, vel_faces, dtdx, check_courant);
-    detail::CheckFluxInputs(bx, flux, face);
-    detail::CheckMassMomentumInputs(bx, mflux, pflux, vel, vface, rho_l, rho_g);
-    dispatch_normal(reconstruction, [&] (auto normal) {
-        detail::FluxesImpl<decltype(normal), true>(bx, flux, face, mflux, pflux, F, vel, vface,
-                                                   u, geom, dt, vel_faces, dtdx, rho_l, rho_g, fluxes_are_area_weighted);
-    });
+    detail::Fluxes(bx, {AMREX_D_DECL(flux_x, flux_y, flux_z)}, {AMREX_D_DECL(face_x, face_y, face_z)},
+                   {AMREX_D_DECL(mflux_x, mflux_y, mflux_z)}, {AMREX_D_DECL(pflux_x, pflux_y, pflux_z)}, F, vel,
+                   vface, {AMREX_D_DECL(umac, vmac, wmac)}, geom, dt, rho_l, rho_g, reconstruction,
+                   fluxes_are_area_weighted, check_courant, true, true);
 }
 
 void
@@ -540,20 +556,11 @@ ComputeMassMomentumFluxes (amrex::Box const& bx,
                            bool check_courant)
 {
     BL_PROFILE("PLIC::ComputeMassMomentumFluxes()");
-    const detail::FaceArrays mflux{AMREX_D_DECL(mflux_x, mflux_y, mflux_z)};
-    const detail::FaceArrays pflux{AMREX_D_DECL(pflux_x, pflux_y, pflux_z)};
     const detail::ConstFaceArrays vface{AMREX_D_DECL(vel_face_x, vel_face_y, vel_face_z)};
-    const detail::ConstFaceArrays u{AMREX_D_DECL(umac, vmac, wmac)};
     detail::RequireVelFace(vface, "PLIC::ComputeMassMomentumFluxes");
-    amrex::GpuArray<amrex::Box, AMREX_SPACEDIM> vel_faces;
-    amrex::GpuArray<amrex::Real, AMREX_SPACEDIM> dtdx;
-    detail::CheckStep(bx, F, u, geom, dt, reconstruction, vel_faces, dtdx, check_courant);
-    detail::CheckMassMomentumInputs(bx, mflux, pflux, vel, vface, rho_l, rho_g);
-    dispatch_normal(reconstruction, [&] (auto normal) {
-        detail::FluxesImpl<decltype(normal), true>(bx, detail::FaceArrays{}, detail::FaceArrays{}, mflux, pflux, F,
-                                                   vel, vface, u, geom, dt, vel_faces, dtdx, rho_l, rho_g,
-                                                   fluxes_are_area_weighted);
-    });
+    detail::Fluxes(bx, {}, {}, {AMREX_D_DECL(mflux_x, mflux_y, mflux_z)}, {AMREX_D_DECL(pflux_x, pflux_y, pflux_z)},
+                   F, vel, vface, {AMREX_D_DECL(umac, vmac, wmac)}, geom, dt, rho_l, rho_g, reconstruction,
+                   fluxes_are_area_weighted, check_courant, false, true);
 }
 
 void
@@ -576,37 +583,30 @@ CorrectiveFluxes (amrex::Box const& bx,
                   int const* iconserv)
 {
     BL_PROFILE("PLIC::CorrectiveFluxes()");
-    const amrex::Array<amrex::Array4<amrex::Real>, AMREX_SPACEDIM> flux{AMREX_D_DECL(flux_x, flux_y, flux_z)};
-    const amrex::Array<amrex::Array4<amrex::Real const>, AMREX_SPACEDIM> face{AMREX_D_DECL(face_x, face_y, face_z)};
-    const amrex::Array<amrex::Array4<amrex::Real const>, AMREX_SPACEDIM> vel{AMREX_D_DECL(umac, vmac, wmac)};
-    const amrex::Array<amrex::Array4<amrex::Real const>, AMREX_SPACEDIM> corr{AMREX_D_DECL(uflux, vflux, wflux)};
+    const detail::FaceArrays flux{AMREX_D_DECL(flux_x, flux_y, flux_z)};
+    const detail::ConstFaceArrays face{AMREX_D_DECL(face_x, face_y, face_z)};
+    const detail::ConstFaceArrays mac{AMREX_D_DECL(umac, vmac, wmac)};
+    const detail::ConstFaceArrays corr{AMREX_D_DECL(uflux, vflux, wflux)};
     for (int d = 0; d < AMREX_SPACEDIM; ++d) {
-        // The same arrays: every face keeps its geometric flux
-        if (corr[d].dataPtr() == vel[d].dataPtr()) { continue; }
         // Checked here, not only in ComputeEdgeStateAndFluxes: with knownFaceState HydroUtils calls
-        // this alone, where the other schemes read neither F nor umac. An empty Array4 fails too.
-        const amrex::Box faces = amrex::surroundingNodes(bx, d);
-        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(detail::FaceBox(flux[d], d).contains(faces) &&
-                                         detail::FaceBox(face[d], d).contains(faces) &&
-                                         detail::FaceBox(vel[d], d).contains(faces) &&
-                                         detail::FaceBox(corr[d], d).contains(faces),
-                                         "PLIC: CorrectiveFluxes needs the fluxes, edge states, umac and u_flux on the faces of bx");
-        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(amrex::Box(F).contains(amrex::grow(bx, d, 1)),
-                                         "PLIC: CorrectiveFluxes needs F with one filled ghost cell");
+        // this alone, where the other schemes read neither F nor umac
+        if (!detail::CorrectsDirection(bx, d, mac, corr, F, "PLIC::CorrectiveFluxes")) { continue; }
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(detail::HoldsFaces(flux[d], bx, d) && detail::HoldsFaces(face[d], bx, d),
+                                         "PLIC::CorrectiveFluxes: the fluxes and edge states are needed on the faces of bx");
         const amrex::Real area = detail::FaceArea(geom, d, fluxes_are_area_weighted);
         amrex::Array4<amrex::Real> const fl = flux[d];
         amrex::Array4<amrex::Real const> const fc = face[d];
-        amrex::Array4<amrex::Real const> const um = vel[d];
+        amrex::Array4<amrex::Real const> const um = mac[d];
         amrex::Array4<amrex::Real const> const uf = corr[d];
-        amrex::ParallelFor(faces, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+        amrex::ParallelFor(amrex::surroundingNodes(bx, d), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
         {
             // Read on the device, so that the boxes of an MFIter loop do not wait for the GPU
             if (iconserv && iconserv[0] == -1) { return; }
-            const amrex::Real u = uf(i, j, k);
-            if (u != um(i, j, k)) {
-                const amrex::Real fe = corrective_fraction(fc, F, amrex::IntVect(AMREX_D_DECL(i, j, k)), d,
-                                                           um(i, j, k), u);
-                fl(i, j, k) = fe * u * area;
+            const amrex::IntVect iv(AMREX_D_DECL(i, j, k));
+            const amrex::Real u = uf(iv);
+            const amrex::Real u0 = um(iv);
+            if (u != u0) {
+                fl(iv) = corrective_fraction(fc, F, iv, d, u0, u) * u * area;
             }
         });
     }
@@ -641,48 +641,34 @@ CorrectiveMassMomentumFluxes (amrex::Box const& bx,
     const detail::ConstFaceArrays face{AMREX_D_DECL(face_x, face_y, face_z)};
     const detail::ConstFaceArrays mac{AMREX_D_DECL(umac, vmac, wmac)};
     const detail::ConstFaceArrays corr{AMREX_D_DECL(uflux, vflux, wflux)};
-    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(vel && amrex::Box(vel).contains(amrex::grow(bx, 1)) &&
-                                     vel.nComp() >= AMREX_SPACEDIM,
-                                     "PLIC: CorrectiveMassMomentumFluxes needs vel with AMREX_SPACEDIM components "
-                                     "and one filled ghost layer");
-    for (auto const* rho : {&rho_l, &rho_g}) {
-        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(!rho->field || amrex::Box(rho->field).contains(amrex::grow(bx, 1)),
-                                         "PLIC: a phase density field needs one filled ghost layer");
-    }
+    detail::CheckCellInputs(bx, vel, rho_l, rho_g);
     for (int d = 0; d < AMREX_SPACEDIM; ++d) {
-        // The same arrays: every face keeps its flux, as in CorrectiveFluxes
-        if (corr[d].dataPtr() == mac[d].dataPtr()) { continue; }
+        if (!detail::CorrectsDirection(bx, d, mac, corr, F, "PLIC::CorrectiveMassMomentumFluxes")) { continue; }
         AMREX_ALWAYS_ASSERT_WITH_MESSAGE(detail::HoldsFaces(mflux[d], bx, d) &&
                                          detail::HoldsFaces(pflux[d], bx, d, AMREX_SPACEDIM) &&
-                                         detail::HoldsFaces(face[d], bx, d) &&
-                                         detail::HoldsFaces(mac[d], bx, d) &&
-                                         detail::HoldsFaces(corr[d], bx, d),
-                                         "PLIC: CorrectiveMassMomentumFluxes needs mflux, pflux (AMREX_SPACEDIM "
-                                         "components), the edge states, umac and u_flux on the faces of bx");
-        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(amrex::Box(F).contains(amrex::grow(bx, d, 1)),
-                                         "PLIC: CorrectiveMassMomentumFluxes needs F with one filled ghost cell");
+                                         detail::HoldsFaces(face[d], bx, d),
+                                         "PLIC::CorrectiveMassMomentumFluxes: mflux, pflux (AMREX_SPACEDIM "
+                                         "components) and the edge states are needed on the faces of bx");
         const amrex::Real area = detail::FaceArea(geom, d, fluxes_are_area_weighted);
         amrex::Array4<amrex::Real> const mf = mflux[d];
         amrex::Array4<amrex::Real> const pf = pflux[d];
         amrex::Array4<amrex::Real const> const fc = face[d];
         amrex::Array4<amrex::Real const> const um = mac[d];
         amrex::Array4<amrex::Real const> const uf = corr[d];
-        const PhaseDensityArray rl = rho_l;
-        const PhaseDensityArray rg = rho_g;
         amrex::ParallelFor(amrex::surroundingNodes(bx, d), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
         {
-            const amrex::Real u = uf(i, j, k);
-            if (u != um(i, j, k)) {
-                const amrex::IntVect iv(AMREX_D_DECL(i, j, k));
+            const amrex::IntVect iv(AMREX_D_DECL(i, j, k));
+            const amrex::Real u = uf(iv);
+            const amrex::Real u0 = um(iv);
+            if (u != u0) {
                 // The liquid of CorrectiveFluxes, and the rest of u in gas, at the densities of the
                 // upwind cell of u, so that rho stays the mixture density of F
-                const amrex::Real fe = corrective_fraction(fc, F, iv, d, um(iv), u);
+                const amrex::Real fe = corrective_fraction(fc, F, iv, d, u0, u);
                 const amrex::IntVect up = upwind_cell(iv, d, u);
-                const auto u3 = up.dim3();
-                const amrex::Real m = (rl(u3.x, u3.y, u3.z) * fe + rg(u3.x, u3.y, u3.z) * (1.0_rt - fe)) * u * area;
+                const amrex::Real m = (rho_l(up) * fe + rho_g(up) * (1.0_rt - fe)) * u * area;
                 const amrex::Real m_old = mf(iv);
                 mf(iv) = m;
-                if (um(iv) * u > 0.0_rt) {
+                if (u0 * u > 0.0_rt) {
                     // The mass comes from where it did: the momentum flux keeps its velocity, the mean
                     // of the pieces near the interface and vel_face away from it, at the new mass. A
                     // face left for FarFieldMomentumFluxes stays marked, to be filled at the new mass.
