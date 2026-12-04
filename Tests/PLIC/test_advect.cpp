@@ -2,6 +2,7 @@
 // PLIC::ComputeEdgeStateAndFluxes in the solver's own MFIter loop, or with
 // HydroUtils::ComputeFluxesOnBoxFromState and advection_type "PLIC" if test.use_hydroutils = 1
 
+#include "test_problems.H"
 #include "test_util.H"
 
 #include <PLICTestUtils.H>
@@ -27,76 +28,6 @@
 namespace plic_test {
 
 namespace {
-
-enum class Prob { Zalesak, Vortex };
-
-struct ProbParm
-{
-    Prob type = Prob::Vortex;
-    Real radius = 0.15_rt;
-    GpuArray<Real, AMREX_SPACEDIM> center = {AMREX_D_DECL(0.5_rt, 0.75_rt, 0.5_rt)};
-    Real slot_width = 0.05_rt;
-    Real slot_length = 0.25_rt;
-    Real period = 4.0_rt;
-};
-
-// The vector potential of the prescribed velocity. Back to the initial shape at t = period. It is
-// its value at t = 0 times time_factor(t), so that the velocity is too.
-struct Potential
-{
-    ProbParm p;
-
-    [[nodiscard]] AMREX_GPU_HOST_DEVICE
-    Real time_factor (Real time) const noexcept
-    {
-        return (p.type == Prob::Vortex) ? std::cos(Math::pi<Real>() * time / p.period) : 1.0_rt;
-    }
-
-    AMREX_GPU_HOST_DEVICE
-    void operator() (const Real* x, Real time, Real* A) const noexcept
-    {
-        constexpr Real pi = Math::pi<Real>();
-        A[0] = A[1] = A[2] = 0.0_rt;
-        if (p.type == Prob::Zalesak) {
-            const Real omega = 2.0_rt * pi / p.period;
-            A[2] = -0.5_rt * omega * ((x[0] - 0.5_rt) * (x[0] - 0.5_rt) + (x[1] - 0.5_rt) * (x[1] - 0.5_rt));
-        } else {
-            const Real ct = time_factor(time);
-            const Real sx2 = std::sin(pi * x[0]) * std::sin(pi * x[0]);
-            const Real sy2 = std::sin(pi * x[1]) * std::sin(pi * x[1]);
-#if AMREX_SPACEDIM == 2
-            A[2] = sx2 * sy2 / pi * ct;
-#else
-            const Real sz2 = std::sin(pi * x[2]) * std::sin(pi * x[2]);
-            A[1] = -sx2 * sz2 / pi * std::sin(2.0_rt * pi * x[1]) * ct;
-            A[2] = sx2 * sy2 / pi * std::sin(2.0_rt * pi * x[2]) * ct;
-#endif
-        }
-    }
-};
-
-// phi > 0 in the liquid. The Zalesak disk is extruded along z.
-AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE Real
-initial_fraction (int i, int j, int k, GeometryData const& geomdata, ProbParm const& p) noexcept
-{
-    auto const c = p.center;
-    const Real R = p.radius;
-    const bool slotted = (p.type == Prob::Zalesak);
-    const Real hw = 0.5_rt * p.slot_width;
-    const Real slot_top = c[1] - R + p.slot_length;
-    auto phi = [=] (Real x, Real y, Real z) -> Real {
-        Real r2 = (x - c[0]) * (x - c[0]) + (y - c[1]) * (y - c[1]);
-#if AMREX_SPACEDIM == 3
-        if (!slotted) { r2 += (z - c[2]) * (z - c[2]); }
-#else
-        amrex::ignore_unused(z);
-#endif
-        if (r2 > R * R) { return -1.0_rt; }
-        if (slotted && std::abs(x - c[0]) < hw && y < slot_top) { return -1.0_rt; }
-        return 1.0_rt;
-    };
-    return Clamp(PLIC::cell_fraction(i, j, k, geomdata, phi, 16), 0.0_rt, 1.0_rt);
-}
 
 // The ghost cells beyond the domain are all extrapolated or periodic: nothing is prescribed
 auto make_bndry (Geometry const& geom, Vector<BCRec> const& bcrec)
@@ -127,6 +58,14 @@ public:
         pp.query("period", m_prob.period);
         pp.query("slot_width", m_prob.slot_width);
         pp.query("slot_length", m_prob.slot_length);
+        pp.query("vortex_scale", m_prob.vortex_scale);
+        pp.query("expansion_rate", m_prob.expansion_rate);
+        pp.query("expansion_lo", m_prob.expansion_lo);
+        pp.query("expansion_hi", m_prob.expansion_hi);
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(m_prob.expansion_hi >= m_prob.expansion_lo,
+                                         "prob.expansion_hi must not be below prob.expansion_lo");
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(m_prob.expansion_rate == 0.0_rt || !Geom(0).isPeriodic(0),
+                                         "an expansion needs a domain that is not periodic in x");
         Vector<Real> v;
         if (pp.queryarr("center", v)) { for (int d = 0; d < AMREX_SPACEDIM; ++d) { m_prob.center[d] = v[d]; } }
 
@@ -385,12 +324,7 @@ public:
     {
         auto const& F = m_F[lev].const_arrays();
         for (int d = 0; d < AMREX_SPACEDIM; ++d) {
-            Real area = 1.0_rt;
-            if (area_weighted) {
-                for (int t = 0; t < AMREX_SPACEDIM; ++t) {
-                    if (t != d) { area *= Geom(lev).CellSize(t); }
-                }
-            }
+            const Real area = area_weighted ? face_area(Geom(lev), d) : 1.0_rt;
             auto const& ex = expected[d].arrays();
             auto const& ge = geometric[d].const_arrays();
             auto const& ed = fc[d].const_arrays();
@@ -620,6 +554,17 @@ public:
             m_umac0[lev][d].define(convert(ba, IntVect::TheDimensionVector(d)), dm, 1, 1);
         }
         testutils::FaceVelocityFromPotential(GetArrOfPtrs(m_umac0[lev]), Geom(lev), 0.0_rt, Potential{m_prob});
+        if (m_prob.expansion_rate != 0.0_rt) {
+            // The divergent part, scaled by the time factor with the rest (see Velocity)
+            const auto prob = m_prob;
+            const Real xlo = Geom(lev).ProbLo(0);
+            const Real dx = Geom(lev).CellSize(0);
+            auto const& u = m_umac0[lev][0].arrays();
+            ParallelFor(m_umac0[lev][0], IntVect(1), [=] AMREX_GPU_DEVICE (int b, int i, int j, int k) noexcept {
+                u[b](i, j, k) += expansion_velocity(xlo + static_cast<Real>(i) * dx, prob);
+            });
+            Gpu::streamSynchronize();
+        }
         // Ghost faces across a periodic boundary from their images, as a solver's would be: the
         // velocity of the rotation of Zalesak's disk is not periodic
         for (auto& u : m_umac0[lev]) { u.FillBoundary(Geom(lev).periodicity()); }

@@ -345,3 +345,110 @@ eprint = {
 abstract = { Linear advection of a scalar quantity by a specified velocity field arises in a number of different applications. Of particular interest here is the transport of species and energy in low Mach number models for combustion, atmospheric flows, and astrophysics, as well as contaminant transport in Darcy models of saturated subsurface flow. An important characteristic of these problems is that the velocity field is not known analytically. Instead, an auxiliary equation is solved to compute averages of the velocities over faces in a finite volume discretization. In this paper, we present a customized three-dimensional finite volume advection scheme for this class of problems that provides accurate resolution for smooth problems while avoiding undershoot and overshoot for nonsmooth profiles. The method is an extension of an algorithm by Bell, Dawson, and Shubin (BDS), which was developed for a class of scalar conservation laws arising in porous media flows in two dimensions. The original BDS algorithm is a variant of unsplit, higher-order Godunov methods based on construction of a limited bilinear profile within each computational cell. Here we present a three-dimensional extension of the original BDS algorithm that is based on a limited trilinear profile within each cell. We compare this new method to several other unsplit approaches, including piecewise linear methods, piecewise parabolic methods, and wave propagation schemes. }
 }
 
+
+@article{ScardovelliZaleski2000,
+  author={R. Scardovelli and S. Zaleski},
+  title={Analytical relations connecting linear interfaces and volume fractions in rectangular grids},
+  journal={Journal of Computational Physics},
+  volume={164},
+  number={1},
+  pages={228--237},
+  year={2000},
+  doi={10.1006/jcph.2000.6567}
+}
+
+@article{OwkesDesjardins2014,
+  author={M. Owkes and O. Desjardins},
+  title={A computational framework for conservative, three-dimensional, unsplit, geometric transport with application to the volume-of-fluid ({VOF}) method},
+  journal={Journal of Computational Physics},
+  volume={270},
+  pages={587--612},
+  year={2014},
+  doi={10.1016/j.jcp.2014.04.022}
+}
+
+@article{Aulisa2007,
+  author={E. Aulisa and S. Manservisi and R. Scardovelli and S. Zaleski},
+  title={Interface reconstruction with least-squares fit and split advection in three-dimensional {C}artesian geometry},
+  journal={Journal of Computational Physics},
+  volume={225},
+  number={2},
+  pages={2301--2319},
+  year={2007},
+  doi={10.1016/j.jcp.2007.03.015}
+}
+
+@incollection{Youngs1982,
+  author={D. L. Youngs},
+  title={Time-dependent multi-material flow with large fluid distortion},
+  booktitle={Numerical Methods for Fluid Dynamics},
+  editor={K. W. Morton and M. J. Baines},
+  publisher={Academic Press},
+  pages={273--285},
+  year={1982}
+}
+
+@article{Kawano2016,
+  author={A. Kawano},
+  title={A simple volume-of-fluid reconstruction method for three-dimensional two-phase flows},
+  journal={Computers \& Fluids},
+  volume={134--135},
+  pages={130--145},
+  year={2016},
+  doi={10.1016/j.compfluid.2016.05.014}
+}
+
+@article{Francois2006,
+  author={M. M. Francois and S. J. Cummins and E. D. Dendy and D. B. Kothe and J. M. Sicilian and M. W. Williams},
+  title={A balanced-force algorithm for continuous and sharp interfacial surface tension models within a volume tracking framework},
+  journal={Journal of Computational Physics},
+  volume={213},
+  number={1},
+  pages={141--173},
+  year={2006},
+  doi={10.1016/j.jcp.2005.08.004}
+}
+
+@article{Rudman1998,
+  author={M. Rudman},
+  title={A volume-tracking method for incompressible multifluid flows with large density variations},
+  journal={International Journal for Numerical Methods in Fluids},
+  volume={28},
+  number={2},
+  pages={357--378},
+  year={1998},
+  doi={10.1002/(SICI)1097-0363(19980815)28:2<357::AID-FLD750>3.0.CO;2-D}
+}
+
+@article{Zalesak1979,
+  author={S. T. Zalesak},
+  title={Fully multidimensional flux-corrected transport algorithms for fluids},
+  journal={Journal of Computational Physics},
+  volume={31},
+  number={3},
+  pages={335--362},
+  year={1979},
+  doi={10.1016/0021-9991(79)90051-2}
+}
+
+@article{RiderKothe1998,
+  author={W. J. Rider and D. B. Kothe},
+  title={Reconstructing volume tracking},
+  journal={Journal of Computational Physics},
+  volume={141},
+  number={2},
+  pages={112--152},
+  year={1998},
+  doi={10.1006/jcph.1998.5906}
+}
+
+@article{LeVeque1996,
+  author={R. J. LeVeque},
+  title={High-resolution conservative algorithms for advection in incompressible flow},
+  journal={SIAM Journal on Numerical Analysis},
+  volume={33},
+  number={2},
+  pages={627--665},
+  year={1996},
+  doi={10.1137/0733033}
+}

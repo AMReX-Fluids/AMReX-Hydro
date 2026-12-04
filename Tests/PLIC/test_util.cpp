@@ -41,6 +41,15 @@ BCRec uniform_bc (int bc)
     return rec;
 }
 
+Real face_area (Geometry const& geom, int dir)
+{
+    Real area = 1.0_rt;
+    for (int t = 0; t < AMREX_SPACEDIM; ++t) {
+        if (t != dir) { area *= geom.CellSize(t); }
+    }
+    return area;
+}
+
 void fill_plane (MultiFab& F, Geometry const& geom, Plane const& p, IntVect const& extrapolate)
 {
     const auto geomdata = geom.data();

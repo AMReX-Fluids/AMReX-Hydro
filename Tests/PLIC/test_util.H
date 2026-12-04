@@ -26,6 +26,7 @@ void check_geometry ();
 void check_walls ();
 void check_face_density ();
 void check_fluxes ();
+void check_momentum ();
 void check_advect ();
 
 //! Print the outcome of a check, and count it if it fails
@@ -58,6 +59,9 @@ Geometry unit_geometry (int n, IntVect const& periodic);
 
 //! The same boundary condition on every face
 BCRec uniform_bc (int bc);
+
+//! The area of the faces normal to dir, the factor of the area-weighted fluxes
+Real face_area (Geometry const& geom, int dir);
 
 //! F = the volume fraction of the plane in every cell of its fabs, ghost cells included. Beyond the
 //! domain faces of the directions where extrapolate[dir] != 0, a ghost cell takes the value of the
