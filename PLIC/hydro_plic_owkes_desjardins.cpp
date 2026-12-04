@@ -600,6 +600,7 @@ CorrectiveFluxes (amrex::Box const& bx,
         amrex::Array4<amrex::Real const> const uf = corr[d];
         amrex::ParallelFor(amrex::surroundingNodes(bx, d), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
         {
+            amrex::ignore_unused(k); // 2D
             // Read on the device, so that the boxes of an MFIter loop do not wait for the GPU
             if (iconserv && iconserv[0] == -1) { return; }
             const amrex::IntVect iv(AMREX_D_DECL(i, j, k));
@@ -657,6 +658,7 @@ CorrectiveMassMomentumFluxes (amrex::Box const& bx,
         amrex::Array4<amrex::Real const> const uf = corr[d];
         amrex::ParallelFor(amrex::surroundingNodes(bx, d), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
         {
+            amrex::ignore_unused(k); // 2D
             const amrex::IntVect iv(AMREX_D_DECL(i, j, k));
             const amrex::Real u = uf(iv);
             const amrex::Real u0 = um(iv);
