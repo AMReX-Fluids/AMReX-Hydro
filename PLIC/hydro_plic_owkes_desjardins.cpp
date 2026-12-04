@@ -625,9 +625,6 @@ CorrectiveMassMomentumFluxes (amrex::Box const& bx,
                                            amrex::Array4<amrex::Real const> const& face_z),
                               amrex::Array4<amrex::Real const> const& F,
                               amrex::Array4<amrex::Real const> const& vel,
-                              AMREX_D_DECL(amrex::Array4<amrex::Real const> const& vel_face_x,
-                                           amrex::Array4<amrex::Real const> const& vel_face_y,
-                                           amrex::Array4<amrex::Real const> const& vel_face_z),
                               AMREX_D_DECL(amrex::Array4<amrex::Real const> const& umac,
                                            amrex::Array4<amrex::Real const> const& vmac,
                                            amrex::Array4<amrex::Real const> const& wmac),
@@ -642,7 +639,6 @@ CorrectiveMassMomentumFluxes (amrex::Box const& bx,
     const detail::FaceArrays mflux{AMREX_D_DECL(mflux_x, mflux_y, mflux_z)};
     const detail::FaceArrays pflux{AMREX_D_DECL(pflux_x, pflux_y, pflux_z)};
     const detail::ConstFaceArrays face{AMREX_D_DECL(face_x, face_y, face_z)};
-    const detail::ConstFaceArrays vface{AMREX_D_DECL(vel_face_x, vel_face_y, vel_face_z)};
     const detail::ConstFaceArrays mac{AMREX_D_DECL(umac, vmac, wmac)};
     const detail::ConstFaceArrays corr{AMREX_D_DECL(uflux, vflux, wflux)};
     AMREX_ALWAYS_ASSERT_WITH_MESSAGE(vel && amrex::Box(vel).contains(amrex::grow(bx, 1)) &&
@@ -659,19 +655,16 @@ CorrectiveMassMomentumFluxes (amrex::Box const& bx,
         AMREX_ALWAYS_ASSERT_WITH_MESSAGE(detail::HoldsFaces(mflux[d], bx, d) &&
                                          detail::HoldsFaces(pflux[d], bx, d, AMREX_SPACEDIM) &&
                                          detail::HoldsFaces(face[d], bx, d) &&
-                                         (!vface[d] || detail::HoldsFaces(vface[d], bx, d, AMREX_SPACEDIM)) &&
                                          detail::HoldsFaces(mac[d], bx, d) &&
                                          detail::HoldsFaces(corr[d], bx, d),
                                          "PLIC: CorrectiveMassMomentumFluxes needs mflux, pflux (AMREX_SPACEDIM "
-                                         "components), the edge states, umac and u_flux on the faces of bx, and "
-                                         "vel_face, if given, with AMREX_SPACEDIM components");
+                                         "components), the edge states, umac and u_flux on the faces of bx");
         AMREX_ALWAYS_ASSERT_WITH_MESSAGE(amrex::Box(F).contains(amrex::grow(bx, d, 1)),
                                          "PLIC: CorrectiveMassMomentumFluxes needs F with one filled ghost cell");
         const amrex::Real area = detail::FaceArea(geom, d, fluxes_are_area_weighted);
         amrex::Array4<amrex::Real> const mf = mflux[d];
         amrex::Array4<amrex::Real> const pf = pflux[d];
         amrex::Array4<amrex::Real const> const fc = face[d];
-        amrex::Array4<amrex::Real const> const vf = vface[d];
         amrex::Array4<amrex::Real const> const um = mac[d];
         amrex::Array4<amrex::Real const> const uf = corr[d];
         const PhaseDensityArray rl = rho_l;
@@ -687,11 +680,16 @@ CorrectiveMassMomentumFluxes (amrex::Box const& bx,
                 const amrex::IntVect up = upwind_cell(iv, d, u);
                 const auto u3 = up.dim3();
                 const amrex::Real m = (rl(u3.x, u3.y, u3.z) * fe + rg(u3.x, u3.y, u3.z) * (1.0_rt - fe)) * u * area;
+                const amrex::Real m_old = mf(iv);
                 mf(iv) = m;
                 if (um(iv) * u > 0.0_rt) {
-                    // The upwind cell of umac, which vel_face was upwinded by, is that of u
-                    for (int n = 0; n < AMREX_SPACEDIM; ++n) {
-                        pf(iv, n) = vf ? m * vf(iv, n) : far_field_mark;
+                    // The mass comes from where it did: the momentum flux keeps its velocity, the mean
+                    // of the pieces near the interface and vel_face away from it, at the new mass. A
+                    // face left for FarFieldMomentumFluxes stays marked, to be filled at the new mass.
+                    if (!amrex::isnan(pf(iv, 0))) {
+                        for (int n = 0; n < AMREX_SPACEDIM; ++n) {
+                            pf(iv, n) = (m_old != 0.0_rt) ? m * (pf(iv, n) / m_old) : m * vel(up, n);
+                        }
                     }
                 } else {
                     // Reversed, or no flow in umac: the velocity of the cell the mass comes from

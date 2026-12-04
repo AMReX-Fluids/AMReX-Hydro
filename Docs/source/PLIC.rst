@@ -216,11 +216,12 @@ fraction fluxes, and the mass and momentum fluxes must follow, or :math:`\rho^{n
 mixture density of :math:`F^{n+1}` on those faces. ``PLIC::CorrectiveMassMomentumFluxes`` does that,
 with the same ``umac`` and ``u_flux``: the mass flux is
 :math:`(\rho_l f_e + \rho_g (1 - f_e))\, u_{flux}`, with :math:`f_e` the liquid fraction of
-``PLIC::CorrectiveFluxes`` and the phase densities of the upwind cell of ``u_flux``. The momentum
-flux is the mass flux times the velocity of the cell that mass comes from: ``vel_face`` where
-``u_flux`` has the sign of ``umac``, which ``vel_face`` is upwinded by, and otherwise the cell
-velocity ``vel`` of the upwind cell of ``u_flux``. It reads :math:`F^n`, so call it, like
-``PLIC::CorrectiveFluxes``, before :math:`F` is updated.
+``PLIC::CorrectiveFluxes`` and the phase densities of the upwind cell of ``u_flux``. Where
+``u_flux`` has the sign of ``umac`` the momentum flux keeps its velocity at the new mass: the mean
+velocity of the pieces near the interface, ``vel_face`` away from it. Where ``u_flux`` is reversed,
+or ``umac`` is zero, it is the mass flux times the cell velocity ``vel`` of the upwind cell of
+``u_flux``, the cell the mass comes from. It reads :math:`F^n` and the uncorrected fluxes, so call
+it, like ``PLIC::CorrectiveFluxes``, once, before :math:`F` is updated.
 
 Called separately, the two functions cut the flux volumes twice, and the cuts are most of their cost.
 They depend only on :math:`F^n`, the face velocities and :math:`\Delta t`, so an overload of
@@ -245,9 +246,8 @@ The first call marks the momentum fluxes of the faces away from the interface wi
 the solver may update :math:`F` in place in between. The fluxes are then those of the two separate
 calls, to the bit. Call it on the same boxes as the first: a face left marked carries the NaN into
 the momentum update. With a corrective velocity, call ``PLIC::CorrectiveMassMomentumFluxes`` between
-the two, before :math:`F` is updated, with empty Array4s for ``vel_face``: it marks the corrected
-faces that need ``vel_face`` likewise, and ``FarFieldMomentumFluxes`` fills them from their corrected
-mass fluxes.
+the two, before :math:`F` is updated: the marked faces stay marked, and ``FarFieldMomentumFluxes``
+fills them at their corrected mass fluxes.
 
 ``FarFieldMomentumFluxes`` takes any NaN in the first component of a momentum flux for the mark. A NaN
 computed near the interface, from unfilled ghost cells of ``vel`` for instance, is then overwritten

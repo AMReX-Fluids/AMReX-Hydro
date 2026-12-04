@@ -332,8 +332,8 @@ void ComputeEdgeStateAndFluxes (amrex::Box const& bx,
  *        ComputeEdgeStateAndFluxes overload with mass and momentum fluxes marks with far_field_mark.
  *
  * The faces are those marked in pflux, so it needs no volume fraction: the solver may have updated F
- * since. The faces near the interface are left as they are. Faces that CorrectiveMassMomentumFluxes
- * marked, without vel_face, are filled likewise, with their corrected mass flux. Any NaN in the
+ * since. The faces near the interface are left as they are. Marked faces that
+ * CorrectiveMassMomentumFluxes corrected are filled at their corrected mass flux. Any NaN in the
  * first component of pflux counts as the mark (see far_field_mark).
  *
  * \param pflux_x     momentum flux on the x faces of bx, completed in place (likewise y, z)
@@ -364,21 +364,21 @@ void FarFieldMomentumFluxes (amrex::Box const& bx,
  * u_flux is the umac array itself is skipped. Call it with the same umac and u_flux as
  * CorrectiveFluxes, on the fluxes from the same cuts, and before F is updated: it reads F at t^n.
  *
- * The momentum flux is the mass flux times the velocity of the cell the mass comes from: vel_face
- * where u_flux has the sign of umac, since vel_face is upwinded by umac, and otherwise (u_flux
- * reversed, or umac zero) vel in the upwind cell of u_flux. Without vel_face (empty Array4s), the
- * faces that need it are marked with far_field_mark, so that a solver following the two calls of
- * the ComputeEdgeStateAndFluxes overload without vel_face can correct the fluxes with the first and
- * fill them with FarFieldMomentumFluxes after F is updated, to the bit as with vel_face.
+ * Where u_flux has the sign of umac the mass comes from where it did, and the momentum flux keeps
+ * its velocity, pflux / mflux, at the new mass: near the interface the mean velocity of the pieces
+ * of the flux volume, away from it vel_face. Otherwise (u_flux reversed, or umac zero) the momentum
+ * flux is the mass flux times vel in the upwind cell of u_flux. A face that the
+ * ComputeEdgeStateAndFluxes overload without vel_face marked with far_field_mark stays marked, so
+ * that FarFieldMomentumFluxes, after F is updated, fills it at the corrected mass flux.
  *
- * \param mflux_x     mass flux on the x faces of bx, from the mass and momentum fluxes (likewise y, z)
- * \param pflux_x     momentum flux on the x faces of bx, AMREX_SPACEDIM components, likewise
+ * \param mflux_x     mass flux on the x faces of bx, from the mass and momentum fluxes, corrected in
+ *                    place (likewise y, z)
+ * \param pflux_x     momentum flux on the x faces of bx, AMREX_SPACEDIM components, likewise, or
+ *                    marked with far_field_mark away from the interface
  * \param face_x      edge states on the x faces of bx, upwinded by umac, from ComputeEdgeStateAndFluxes
  * \param F           volume fraction at t^n, with one filled ghost cell
  * \param vel         cell-centered velocity at t^n, AMREX_SPACEDIM components, with one filled
  *                    ghost layer, as for ComputeMassMomentumFluxes
- * \param vel_face_x  velocity on the x faces of bx, AMREX_SPACEDIM components, as for
- *                    ComputeMassMomentumFluxes, or an empty Array4 (likewise y, z)
  * \param umac        the face velocity the fluxes were computed with (likewise vmac, wmac)
  * \param uflux       the corrective face velocity (likewise vflux, wflux)
  * \param geom        geometry of the level
@@ -398,9 +398,6 @@ void CorrectiveMassMomentumFluxes (amrex::Box const& bx,
                                                 amrex::Array4<amrex::Real const> const& face_z),
                                    amrex::Array4<amrex::Real const> const& F,
                                    amrex::Array4<amrex::Real const> const& vel,
-                                   AMREX_D_DECL(amrex::Array4<amrex::Real const> const& vel_face_x,
-                                                amrex::Array4<amrex::Real const> const& vel_face_y,
-                                                amrex::Array4<amrex::Real const> const& vel_face_z),
                                    AMREX_D_DECL(amrex::Array4<amrex::Real const> const& umac,
                                                 amrex::Array4<amrex::Real const> const& vmac,
                                                 amrex::Array4<amrex::Real const> const& wmac),

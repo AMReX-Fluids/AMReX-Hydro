@@ -121,10 +121,11 @@ across the domain, and the vortex in a box with walls, and checks, to round-off,
   fields at those values give the same fluxes, to the bit;
 - with a corrective velocity (reversed or faster on some faces), the mass fluxes of
   `CorrectiveMassMomentumFluxes` carry the volume fraction fluxes of `CorrectiveFluxes` at the
-  phase densities of the upwind cell of `u_flux`, and its momentum fluxes are the mass fluxes times
-  `vel_face`, or, where `u_flux` is reversed, the velocity of the upwind cell of `u_flux`, to the bit;
+  phase densities of the upwind cell of `u_flux`, and its momentum fluxes keep their velocity at the
+  new mass, or, where `u_flux` is reversed, carry the velocity of the upwind cell of `u_flux`, to the
+  bit;
 - corrected on the one set of cuts without `vel_face`, and completed by `FarFieldMomentumFluxes`
-  after F is updated in place, the fluxes are those corrected with `vel_face`, to the bit;
+  after F is updated in place, the fluxes are those corrected with `vel_face`;
 - the area-weighted fluxes, corrected or not, are the fluxes times the face area;
 - a uniform velocity stays uniform across the interface;
 - the momentum is conserved, relative to the momentum of one cell of liquid at the largest speed;

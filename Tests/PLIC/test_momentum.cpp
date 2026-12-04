@@ -182,10 +182,9 @@ void check_momentum ()
         // FarFieldMomentumFluxes after the update of F (cuts), of the values from uniform fields
         // (uniform, mass and momentum only) and of one call with vel_face (one_call). With the
         // corrective velocity: the separate calls (corrected), the one set of cuts corrected without
-        // vel_face and completed after the update of F (corrected_cuts), and area-weighted (aw).
+        // vel_face, completed after the update of F (corrected_cuts), and area-weighted (aw).
         FaceSet sep(ba, dm), cuts(ba, dm), uniform_fields(ba, dm), one_call(ba, dm), corrected(ba, dm),
                 corrected_cuts(ba, dm), aw(ba, dm);
-        const Array4<Real const> no_vface{};
         FaceMFs um, vface, uflux;
         for (int d = 0; d < AMREX_SPACEDIM; ++d) {
             const BoxArray fba = convert(ba, IntVect::TheDimensionVector(d));
@@ -313,45 +312,44 @@ void check_momentum ()
                 PLIC::CorrectiveMassMomentumFluxes(bx, PLIC_FACES(corrected.mflux, array),
                                                    PLIC_FACES(corrected.pflux, array),
                                                    PLIC_FACES(sep.face, const_array), Fa, va,
-                                                   PLIC_FACES(vface, const_array), PLIC_FACES(um, const_array),
-                                                   PLIC_FACES(uflux, const_array), geom, rl, rg);
+                                                   PLIC_FACES(um, const_array), PLIC_FACES(uflux, const_array),
+                                                   geom, rl, rg);
                 PLIC::CorrectiveFluxes(bx, PLIC_FACES(corrected_cuts.flux, array),
                                        PLIC_FACES(cuts.face, const_array), Fa, PLIC_FACES(um, const_array),
                                        PLIC_FACES(uflux, const_array), geom);
                 PLIC::CorrectiveMassMomentumFluxes(bx, PLIC_FACES(corrected_cuts.mflux, array),
                                                    PLIC_FACES(corrected_cuts.pflux, array),
                                                    PLIC_FACES(cuts.face, const_array), Fa, va,
-                                                   AMREX_D_DECL(no_vface, no_vface, no_vface),
                                                    PLIC_FACES(um, const_array), PLIC_FACES(uflux, const_array),
                                                    geom, rl, rg);
                 PLIC::CorrectiveFluxes(bx, PLIC_FACES(aw.flux, array), PLIC_FACES(aw.face, const_array), Fa,
                                        PLIC_FACES(um, const_array), PLIC_FACES(uflux, const_array), geom, true);
                 PLIC::CorrectiveMassMomentumFluxes(bx, PLIC_FACES(aw.mflux, array), PLIC_FACES(aw.pflux, array),
                                                    PLIC_FACES(aw.face, const_array), Fa, va,
-                                                   PLIC_FACES(vface, const_array), PLIC_FACES(um, const_array),
-                                                   PLIC_FACES(uflux, const_array), geom, rl, rg, true);
+                                                   PLIC_FACES(um, const_array), PLIC_FACES(uflux, const_array),
+                                                   geom, rl, rg, true);
             }
             Gpu::streamSynchronize();
 
             // Where u_flux differs from umac, the mass flux carries the liquid of the corrected volume
             // fraction flux and the rest of u_flux in gas, at the densities of the upwind cell of
             // u_flux (on every face with values, where the cuts give the same), and the momentum flux
-            // is the mass flux times vel_face where u_flux has the sign of umac, and times the velocity
-            // of the upwind cell of u_flux otherwise, to the bit. Elsewhere the fluxes are left as
-            // they are. The area-weighted fluxes are these times the face area.
+            // keeps its velocity at the new mass where u_flux has the sign of umac, and is the mass
+            // flux times the velocity of the upwind cell of u_flux otherwise, to the bit. Elsewhere
+            // the fluxes are left as they are. The area-weighted fluxes are these times the face area.
             for (int d = 0; d < AMREX_SPACEDIM; ++d) {
                 auto const& fl = corrected.flux[d].const_arrays();
                 auto const& fc = corrected.face[d].const_arrays();
                 auto const& mf = corrected.mflux[d].const_arrays();
                 auto const& pf = corrected.pflux[d].const_arrays();
                 auto const& pf0 = sep.pflux[d].const_arrays();
+                auto const& mf0 = sep.mflux[d].const_arrays();
                 auto const& afl = aw.flux[d].const_arrays();
                 auto const& afc = aw.face[d].const_arrays();
                 auto const& amf = aw.mflux[d].const_arrays();
                 auto const& apf = aw.pflux[d].const_arrays();
                 auto const& uf = uflux[d].const_arrays();
                 auto const& u0 = um[d].const_arrays();
-                auto const& vf = vface[d].const_arrays();
                 auto const& va = vel.const_arrays();
                 auto const& rl = rl_field.const_arrays();
                 auto const& rg = rg_field.const_arrays();
@@ -380,7 +378,9 @@ void check_momentum ()
                         for (int c = 0; c < AMREX_SPACEDIM; ++c) {
                             Real ref = pf0[b](iv, c);
                             if (corr) {
-                                ref = mf[b](iv) * ((u0[b](iv) * u > 0.0_rt) ? vf[b](iv, c) : va[b](up, c));
+                                const Real m0 = mf0[b](iv);
+                                ref = (u0[b](iv) * u > 0.0_rt && m0 != 0.0_rt) ? mf[b](iv) * (pf0[b](iv, c) / m0)
+                                                                              : mf[b](iv) * va[b](up, c);
                             }
                             mom_diff = amrex::max(mom_diff, nan_as_max(std::abs(pf[b](iv, c) - ref)));
                             aw_e = amrex::max(aw_e, nan_as_max(std::abs(apf[b](iv, c) / A - pf[b](iv, c)) / (rs * us * us)));
@@ -474,14 +474,16 @@ void check_momentum ()
         check(corrected_err < 100.0_rt * roundoff_tol,
               "with a corrective velocity, the mass fluxes carry the corrected volume fraction fluxes");
         Print() << "    largest difference of the corrected momentum fluxes from the mass flux times the "
-                   "velocity of its upwind cell " << corrected_mom_diff << "\n";
+                   "velocity of where it comes from " << corrected_mom_diff << "\n";
         check(corrected_mom_diff == 0.0_rt,
-              "with a corrective velocity, the momentum moves with the velocity of the cell its mass comes from");
-        Print() << "    largest difference of the corrected fluxes from one set of cuts without vel_face "
-                << corrected_two_stage_diff << "\n";
-        check(corrected_two_stage_diff == 0.0_rt,
+              "with a corrective velocity, the momentum moves with the velocity of where its mass comes from");
+        // Away from the interface m (mf vel_face / mf) against m vel_face: equal to round-off
+        const Real two_stage_rel = corrected_two_stage_diff / (rho_l * umax * std::max(umax, 1.0_rt));
+        Print() << "    largest relative difference of the corrected fluxes from one set of cuts without vel_face "
+                << two_stage_rel << "\n";
+        check(two_stage_rel < 100.0_rt * roundoff_tol,
               "corrected without vel_face and completed by FarFieldMomentumFluxes, the fluxes are those "
-              "with vel_face, to the bit");
+              "with vel_face");
         Print() << "    largest relative difference of the area-weighted fluxes from the fluxes times the area "
                 << aw_err << "\n";
         check(aw_err < 100.0_rt * roundoff_tol, "the area-weighted fluxes are the fluxes times the face area");
