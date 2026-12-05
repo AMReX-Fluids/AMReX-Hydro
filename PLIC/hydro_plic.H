@@ -28,6 +28,7 @@
 #include <AMReX_MultiFab.H>
 #include <AMReX_Vector.H>
 
+#include <limits>
 #include <string>
 
 namespace PLIC {
@@ -174,6 +175,240 @@ void CheckCourantNumber (AMREX_D_DECL(amrex::MultiFab const& umac,
                         amrex::Geometry const& geom, amrex::Real dt);
 
 /**
+ * \brief Mass and momentum fluxes on the faces of bx, from the same flux volumes as
+ *        ComputeEdgeStateAndFluxes, for momentum advected in conservative form with a large density
+ *        ratio (Rudman, IJNMF 28, 1998).
+ *
+ * Each piece of a flux volume near the interface carries the density of its phase and the velocity of
+ * the cell it lies in. Away from the interface the flux volume is in one phase, and carries the
+ * density of the upwind cell and vel_face. With constant phase densities and
+ * rho^n = PLIC::mixture(F^n, rho_l, rho_g), the solver updates
+ *
+ *     rho^{n+1} = rho^n - dt div(mflux),   (rho u)^{n+1} = (rho u)^n - dt div(pflux)
+ *
+ * and rho^{n+1} is the mixture density of the F^{n+1} of ComputeEdgeStateAndFluxes, to round-off, so
+ * that a uniform velocity stays uniform across the interface whatever the density ratio. Where a flux
+ * volume falls short of its Courant number, where shear folds it onto itself, the mass is that of its
+ * liquid flux and the rest of the Courant number in gas. The momentum is the mass times the mean
+ * velocity of the pieces, so that a uniform velocity stays uniform whatever the densities. The fluxes
+ * follow the conventions of ComputeEdgeStateAndFluxes, and are the same to the bit on faces shared
+ * by boxes.
+ *
+ * Each phase density is a value or a field, as for SharpFaceDensity (pass PhaseDensity::const_array).
+ * With fields, a flux volume carries its liquid at the mean liquid density of its pieces, held within
+ * the liquid densities of the cells they lie in, and likewise its gas. Uniform fields give the fluxes
+ * of their values, to the bit. With fields that vary, rho^{n+1} is the density the solver's phase
+ * densities are carried at, not the mixture density of F^{n+1} and its own new phase densities, which
+ * a low Mach solver gets from its equation of state: the difference is the solver's to handle.
+ *
+ * \param bx              cells whose faces get fluxes
+ * \param mflux_x         output mass flux on the x faces of bx, 1 component (likewise y, z)
+ * \param pflux_x         output momentum flux on the x faces of bx, AMREX_SPACEDIM components
+ * \param F               volume fraction at t^n, as given to ComputeEdgeStateAndFluxes
+ * \param vel             cell-centered velocity at t^n, AMREX_SPACEDIM components from component 0
+ *                        (offset an Array4 for another component), with one filled ghost layer
+ * \param vel_face_x      velocity on the x faces of bx, AMREX_SPACEDIM components, used away from the
+ *                        interface: an upwind value, or the edge state of the solver's velocity scheme
+ * \param umac            face velocity, as given to ComputeEdgeStateAndFluxes (likewise vmac, wmac)
+ * \param geom            geometry of the level
+ * \param dt              the time step, positive
+ * \param rho_l           liquid density at t^n, a value or a field with one filled ghost layer
+ * \param rho_g           gas density at t^n, likewise
+ * \param reconstruction  as given to ComputeEdgeStateAndFluxes
+ * \param fluxes_are_area_weighted  multiply the fluxes by the face area
+ * \param check_courant   as for ComputeEdgeStateAndFluxes
+ */
+void ComputeMassMomentumFluxes (amrex::Box const& bx,
+                                AMREX_D_DECL(amrex::Array4<amrex::Real> const& mflux_x,
+                                             amrex::Array4<amrex::Real> const& mflux_y,
+                                             amrex::Array4<amrex::Real> const& mflux_z),
+                                AMREX_D_DECL(amrex::Array4<amrex::Real> const& pflux_x,
+                                             amrex::Array4<amrex::Real> const& pflux_y,
+                                             amrex::Array4<amrex::Real> const& pflux_z),
+                                amrex::Array4<amrex::Real const> const& F,
+                                amrex::Array4<amrex::Real const> const& vel,
+                                AMREX_D_DECL(amrex::Array4<amrex::Real const> const& vel_face_x,
+                                             amrex::Array4<amrex::Real const> const& vel_face_y,
+                                             amrex::Array4<amrex::Real const> const& vel_face_z),
+                                AMREX_D_DECL(amrex::Array4<amrex::Real const> const& umac,
+                                             amrex::Array4<amrex::Real const> const& vmac,
+                                             amrex::Array4<amrex::Real const> const& wmac),
+                                amrex::Geometry const& geom, amrex::Real dt,
+                                PhaseDensityArray const& rho_l, PhaseDensityArray const& rho_g,
+                                std::string const& reconstruction, bool fluxes_are_area_weighted = false,
+                                bool check_courant = true);
+
+/**
+ * \brief The value of the momentum flux of a face away from the interface left for
+ *        FarFieldMomentumFluxes: a quiet NaN, so that a face it does not fill (a smaller box, or a
+ *        missed call) shows up in the momentum update rather than passing silently.
+ *
+ * FarFieldMomentumFluxes takes any NaN in the first component of pflux for the mark: a NaN computed
+ * on a face near the interface, from unfilled ghost cells of vel for instance, is overwritten there
+ * rather than reaching the momentum update. A debug build asserts that the fluxes near the interface
+ * are not NaN.
+ */
+inline constexpr amrex::Real far_field_mark = std::numeric_limits<amrex::Real>::quiet_NaN();
+
+/**
+ * \brief The fluxes of ComputeEdgeStateAndFluxes and of ComputeMassMomentumFluxes from one set of cuts
+ *        of the flux volumes, for a solver that advances the volume fraction before it has the face
+ *        velocity of its momentum scheme.
+ *
+ * The cuts are most of the cost of both, and depend only on F, umac and dt. This gives the liquid
+ * fluxes and edge states, the mass fluxes on all faces and the momentum fluxes near the interface,
+ * where they come from the cuts. The momentum flux of the faces away from the interface, which
+ * carries the solver's face velocity, is marked with far_field_mark: fill it later with
+ * FarFieldMomentumFluxes, in between the solver may update F in place. The results are then those
+ * of the two separate calls, to the bit.
+ *
+ * \param mflux_x  output mass flux on the x faces of bx, 1 component (likewise y, z)
+ * \param pflux_x  output momentum flux on the x faces of bx, AMREX_SPACEDIM components, set near the
+ *                 interface and marked away from it
+ * \param vel      cell-centered velocity at t^n, as for ComputeMassMomentumFluxes
+ *
+ * The other parameters are those of ComputeEdgeStateAndFluxes and ComputeMassMomentumFluxes.
+ */
+void ComputeEdgeStateAndFluxes (amrex::Box const& bx,
+                                AMREX_D_DECL(amrex::Array4<amrex::Real> const& flux_x,
+                                             amrex::Array4<amrex::Real> const& flux_y,
+                                             amrex::Array4<amrex::Real> const& flux_z),
+                                AMREX_D_DECL(amrex::Array4<amrex::Real> const& face_x,
+                                             amrex::Array4<amrex::Real> const& face_y,
+                                             amrex::Array4<amrex::Real> const& face_z),
+                                AMREX_D_DECL(amrex::Array4<amrex::Real> const& mflux_x,
+                                             amrex::Array4<amrex::Real> const& mflux_y,
+                                             amrex::Array4<amrex::Real> const& mflux_z),
+                                AMREX_D_DECL(amrex::Array4<amrex::Real> const& pflux_x,
+                                             amrex::Array4<amrex::Real> const& pflux_y,
+                                             amrex::Array4<amrex::Real> const& pflux_z),
+                                amrex::Array4<amrex::Real const> const& F,
+                                amrex::Array4<amrex::Real const> const& vel,
+                                AMREX_D_DECL(amrex::Array4<amrex::Real const> const& umac,
+                                             amrex::Array4<amrex::Real const> const& vmac,
+                                             amrex::Array4<amrex::Real const> const& wmac),
+                                amrex::Geometry const& geom, amrex::Real dt,
+                                PhaseDensityArray const& rho_l, PhaseDensityArray const& rho_g,
+                                std::string const& reconstruction, bool fluxes_are_area_weighted = false,
+                                bool check_courant = true);
+
+/**
+ * \brief The fluxes of ComputeEdgeStateAndFluxes and of ComputeMassMomentumFluxes from one set of cuts
+ *        of the flux volumes, for a solver that has the face velocity of its momentum scheme already.
+ *
+ * The same as the two separate calls, to the bit, at the cost of one: the momentum flux of the faces
+ * away from the interface carries vel_face, as in ComputeMassMomentumFluxes.
+ *
+ * The parameters are those of ComputeEdgeStateAndFluxes and ComputeMassMomentumFluxes.
+ */
+void ComputeEdgeStateAndFluxes (amrex::Box const& bx,
+                                AMREX_D_DECL(amrex::Array4<amrex::Real> const& flux_x,
+                                             amrex::Array4<amrex::Real> const& flux_y,
+                                             amrex::Array4<amrex::Real> const& flux_z),
+                                AMREX_D_DECL(amrex::Array4<amrex::Real> const& face_x,
+                                             amrex::Array4<amrex::Real> const& face_y,
+                                             amrex::Array4<amrex::Real> const& face_z),
+                                AMREX_D_DECL(amrex::Array4<amrex::Real> const& mflux_x,
+                                             amrex::Array4<amrex::Real> const& mflux_y,
+                                             amrex::Array4<amrex::Real> const& mflux_z),
+                                AMREX_D_DECL(amrex::Array4<amrex::Real> const& pflux_x,
+                                             amrex::Array4<amrex::Real> const& pflux_y,
+                                             amrex::Array4<amrex::Real> const& pflux_z),
+                                amrex::Array4<amrex::Real const> const& F,
+                                amrex::Array4<amrex::Real const> const& vel,
+                                AMREX_D_DECL(amrex::Array4<amrex::Real const> const& vel_face_x,
+                                             amrex::Array4<amrex::Real const> const& vel_face_y,
+                                             amrex::Array4<amrex::Real const> const& vel_face_z),
+                                AMREX_D_DECL(amrex::Array4<amrex::Real const> const& umac,
+                                             amrex::Array4<amrex::Real const> const& vmac,
+                                             amrex::Array4<amrex::Real const> const& wmac),
+                                amrex::Geometry const& geom, amrex::Real dt,
+                                PhaseDensityArray const& rho_l, PhaseDensityArray const& rho_g,
+                                std::string const& reconstruction, bool fluxes_are_area_weighted = false,
+                                bool check_courant = true);
+
+/**
+ * \brief The momentum flux mflux * vel_face on the faces of bx away from the interface, which the
+ *        ComputeEdgeStateAndFluxes overload with mass and momentum fluxes marks with far_field_mark.
+ *
+ * The faces are those marked in pflux, so it needs no volume fraction: the solver may have updated F
+ * since. The faces near the interface are left as they are. Marked faces that
+ * CorrectiveMassMomentumFluxes corrected are filled at their corrected mass flux. Any NaN in the
+ * first component of pflux counts as the mark (see far_field_mark).
+ *
+ * \param pflux_x     momentum flux on the x faces of bx, completed in place (likewise y, z)
+ * \param mflux_x     mass flux on the x faces of bx, from ComputeEdgeStateAndFluxes
+ * \param vel_face_x  velocity on the x faces of bx, AMREX_SPACEDIM components, as for
+ *                    ComputeMassMomentumFluxes
+ */
+void FarFieldMomentumFluxes (amrex::Box const& bx,
+                             AMREX_D_DECL(amrex::Array4<amrex::Real> const& pflux_x,
+                                          amrex::Array4<amrex::Real> const& pflux_y,
+                                          amrex::Array4<amrex::Real> const& pflux_z),
+                             AMREX_D_DECL(amrex::Array4<amrex::Real const> const& mflux_x,
+                                          amrex::Array4<amrex::Real const> const& mflux_y,
+                                          amrex::Array4<amrex::Real const> const& mflux_z),
+                             AMREX_D_DECL(amrex::Array4<amrex::Real const> const& vel_face_x,
+                                          amrex::Array4<amrex::Real const> const& vel_face_y,
+                                          amrex::Array4<amrex::Real const> const& vel_face_z));
+
+/**
+ * \brief The counterpart of CorrectiveFluxes for the mass and momentum fluxes: overwrite them on the
+ *        faces where a corrective velocity u_flux differs from umac (bit for bit), so that they carry
+ *        the volume fraction flux of CorrectiveFluxes.
+ *
+ * There the mass flux is (rho_l fe + rho_g (1 - fe)) u_flux, with fe the liquid fraction of
+ * CorrectiveFluxes and the phase densities of the upwind cell of u_flux. With constant phase
+ * densities, rho^{n+1} is then the mixture density of the F^{n+1} of the corrected fluxes, to
+ * round-off, as without a correction. Decided face by face, as CorrectiveFluxes; a direction whose
+ * u_flux is the umac array itself is skipped. Call it with the same umac and u_flux as
+ * CorrectiveFluxes, on the fluxes from the same cuts, and before F is updated: it reads F at t^n.
+ *
+ * Where u_flux has the sign of umac the mass comes from where it did, and the momentum flux keeps
+ * its velocity, pflux / mflux, at the new mass: near the interface the mean velocity of the pieces
+ * of the flux volume, away from it vel_face. Otherwise (u_flux reversed, or umac zero) the momentum
+ * flux is the mass flux times vel in the upwind cell of u_flux. A face that the
+ * ComputeEdgeStateAndFluxes overload without vel_face marked with far_field_mark stays marked, so
+ * that FarFieldMomentumFluxes, after F is updated, fills it at the corrected mass flux.
+ *
+ * \param mflux_x     mass flux on the x faces of bx, from the mass and momentum fluxes, corrected in
+ *                    place (likewise y, z)
+ * \param pflux_x     momentum flux on the x faces of bx, AMREX_SPACEDIM components, likewise, or
+ *                    marked with far_field_mark away from the interface
+ * \param face_x      edge states on the x faces of bx, upwinded by umac, from ComputeEdgeStateAndFluxes
+ * \param F           volume fraction at t^n, with one filled ghost cell
+ * \param vel         cell-centered velocity at t^n, AMREX_SPACEDIM components, with one filled
+ *                    ghost layer, as for ComputeMassMomentumFluxes
+ * \param umac        the face velocity the fluxes were computed with (likewise vmac, wmac)
+ * \param uflux       the corrective face velocity (likewise vflux, wflux)
+ * \param geom        geometry of the level
+ * \param rho_l       liquid density at t^n, a value or a field with one filled ghost layer
+ * \param rho_g       gas density at t^n, likewise
+ * \param fluxes_are_area_weighted  as passed to the flux functions
+ */
+void CorrectiveMassMomentumFluxes (amrex::Box const& bx,
+                                   AMREX_D_DECL(amrex::Array4<amrex::Real> const& mflux_x,
+                                                amrex::Array4<amrex::Real> const& mflux_y,
+                                                amrex::Array4<amrex::Real> const& mflux_z),
+                                   AMREX_D_DECL(amrex::Array4<amrex::Real> const& pflux_x,
+                                                amrex::Array4<amrex::Real> const& pflux_y,
+                                                amrex::Array4<amrex::Real> const& pflux_z),
+                                   AMREX_D_DECL(amrex::Array4<amrex::Real const> const& face_x,
+                                                amrex::Array4<amrex::Real const> const& face_y,
+                                                amrex::Array4<amrex::Real const> const& face_z),
+                                   amrex::Array4<amrex::Real const> const& F,
+                                   amrex::Array4<amrex::Real const> const& vel,
+                                   AMREX_D_DECL(amrex::Array4<amrex::Real const> const& umac,
+                                                amrex::Array4<amrex::Real const> const& vmac,
+                                                amrex::Array4<amrex::Real const> const& wmac),
+                                   AMREX_D_DECL(amrex::Array4<amrex::Real const> const& uflux,
+                                                amrex::Array4<amrex::Real const> const& vflux,
+                                                amrex::Array4<amrex::Real const> const& wflux),
+                                   amrex::Geometry const& geom,
+                                   PhaseDensityArray const& rho_l, PhaseDensityArray const& rho_g,
+                                   bool fluxes_are_area_weighted = false);
+
+/**
  * \brief Overwrite the ghost cells of F beyond the domain faces where F is extrapolated, by extending
  *        the planes of the interior interface. At a wall the interface then meets the wall at whatever
  *        angle it has: a free contact line. Extrapolated values impose 90 degrees instead, and the
@@ -211,7 +446,8 @@ void FillWallGhosts (amrex::MultiFab& F, amrex::Geometry const& geom, amrex::BCR
                      std::string const& reconstruction);
 
 /**
- * \brief The density of one phase for SharpFaceDensity: a value, or a cell-centered field.
+ * \brief The density of one phase: a value, or a cell-centered field. SharpFaceDensity takes it as is;
+ *        the per-box mass and momentum fluxes take its const_array.
  *
  * The field is the density of that phase, not the mixture density: it is defined in every cell,
  * extended across the interface by the solver (a low Mach solver may give the gas density from its
@@ -227,6 +463,12 @@ struct PhaseDensity
     PhaseDensity (amrex::MultiFab const& a_field) noexcept : field(&a_field) {}
     // It keeps a pointer to the field: not to a temporary
     PhaseDensity (amrex::MultiFab&& a_field) = delete;
+
+    //! The density on the box of mfi, for the per-box functions
+    [[nodiscard]] PhaseDensityArray const_array (amrex::MFIter const& mfi) const noexcept
+    {
+        return field ? PhaseDensityArray(field->const_array(mfi)) : PhaseDensityArray(value);
+    }
 
     amrex::Real value = 0.0;
     amrex::MultiFab const* field = nullptr;
