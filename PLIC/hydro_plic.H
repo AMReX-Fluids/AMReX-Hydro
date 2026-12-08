@@ -69,7 +69,9 @@ void FitPlanes (amrex::MultiFab& plane, amrex::MultiFab const& F, int ngrow,
  * The flux through a face is the liquid inside its flux volume, the region bounded by the face and
  * its corners traced back along the flow over dt, divided by dt: F^{n+1} = F^n - dt div(flux)
  * conserves the liquid volume to round-off and, as the flux volumes tile, keeps F in [0,1] up to
- * round-off, without clipping. The exception is a face whose traced face has almost no extent normal
+ * round-off, without clipping. The flux volumes of a cell hold dt times the discrete divergence of
+ * the face velocities, so the scheme adds none of its own: where it is positive F stays in [0,1],
+ * and where it is negative in a cell that holds liquid F can exceed 1. The exception is a face whose traced face has almost no extent normal
  * to it: its flux volume is held near the face and falls short of the Courant number, and its liquid
  * is the Courant number times the liquid fraction of what remains. A cell full of one phase stays
  * full there, but next to the interface F can leave [0,1] by more than round-off.
@@ -91,8 +93,9 @@ void FitPlanes (amrex::MultiFab& plane, amrex::MultiFab const& F, int ngrow,
  * \param flux_x          output flux on the x faces of bx (likewise y, z)
  * \param face_x          output edge state on the x faces of bx (likewise y, z)
  * \param F               volume fraction at t^n, with nGrowF(reconstruction) filled ghost cells
- * \param umac            face velocity at t^{n+1/2}, discretely divergence-free, with one filled ghost
- *                        layer (likewise vmac, wmac). No ghost face beyond a domain face that is not
+ * \param umac            face velocity at t^{n+1/2}, with the discrete divergence the solver intends
+ *                        (zero after an incompressible projection; see the docs for S != 0), with one
+ *                        filled ghost layer (likewise vmac, wmac). No ghost face beyond a domain face that is not
  *                        periodic is read: there the faces on the domain boundary stand in for them,
  *                        whatever the boundary condition. The face Courant number must be below 1, on
  *                        the ghost faces too: checked in every build, here or by CheckCourantNumber.

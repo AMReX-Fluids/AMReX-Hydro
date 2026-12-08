@@ -1,0 +1,37 @@
+# A circle inside a band of expanding fluid, x in [1/8, 7/8], with divergence 0.5 in both phases and
+# no source term: the liquid is diluted and stretched in x, so that every cell of the circle becomes
+# mixed. The liquid volume is still conserved to round-off, and as the flow only expands, F stays in
+# [0,1]. There is no shape error to check.
+test.kind = advect
+
+geometry.is_periodic = 0 0
+geometry.coord_sys   = 0
+geometry.prob_lo     = 0.0 0.0
+geometry.prob_hi     = 1.0 1.0
+
+amr.n_cell          = 128 128
+amr.max_level       = 0
+amr.max_grid_size   = 32
+amr.blocking_factor = 8
+
+prob.type           = vortex
+prob.center         = 0.4 0.5
+prob.radius         = 0.15
+prob.period         = 4.0
+prob.vortex_scale   = 0.0
+prob.expansion_rate = 0.5
+prob.expansion_lo   = 0.125
+prob.expansion_hi   = 0.875
+
+# Courant number 0.375 at the peak speed (0.375), dx = 1/128; the time factor stays positive
+amr.fixed_dt  = 0.0078125
+amr.stop_time = 1.0
+
+# Advect through HydroUtils, and compare with PLIC::ComputeEdgeStateAndFluxes
+test.use_hydroutils    = 1
+
+test.max_volume_change = 1.0e-13
+test.max_f_excursion   = 1.0e-9
+
+# Uncomment to write the final F (component "vof", every level) as a plotfile
+# test.plot_file = plt_dilate

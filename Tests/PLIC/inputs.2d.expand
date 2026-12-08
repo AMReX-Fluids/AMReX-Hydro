@@ -1,0 +1,43 @@
+# A circle in a weakened single vortex, beside a band of expanding gas, x in [1/16, 1/4], whose
+# outflow leaves through the high x face. The discrete divergence of the face velocities is 1 in the
+# band and 0 elsewhere. Both parts reverse at t = period/2, so that the band compresses in the second
+# half and the circle returns at t = period. The liquid never enters the band: the method adds no
+# divergence of its own, so the circle advects as in a divergence-free flow.
+test.kind = advect
+
+geometry.is_periodic = 0 0
+geometry.coord_sys   = 0
+geometry.prob_lo     = 0.0 0.0
+geometry.prob_hi     = 1.0 1.0
+
+amr.n_cell          = 64 64
+amr.max_level       = 2
+amr.ref_ratio       = 2 2
+amr.regrid_int      = 4
+amr.n_error_buf     = 2 2
+amr.grid_eff        = 0.7
+amr.blocking_factor = 8
+amr.max_grid_size   = 64
+
+prob.type           = vortex
+prob.center         = 0.6 0.5
+prob.radius         = 0.15
+prob.period         = 2.0
+prob.vortex_scale   = 0.25
+prob.expansion_rate = 1.0
+prob.expansion_lo   = 0.0625
+prob.expansion_hi   = 0.25
+
+# Courant number below 0.5 on the finest level (dx = 1/256) at the peak speed (about 0.44)
+amr.fixed_dt  = 0.00390625
+amr.stop_time = 2.0
+
+# Advect through HydroUtils, and compare with PLIC::ComputeEdgeStateAndFluxes
+test.use_hydroutils    = 1
+
+test.max_l1            = 5.0e-5
+test.max_volume_change = 1.0e-13
+test.max_f_excursion   = 1.0e-9
+
+# Uncomment to write the final F (component "vof", every level) as a plotfile
+# test.plot_file = plt_expand

@@ -23,7 +23,24 @@ struct ProbParm
     Real slot_width = 0.05_rt;
     Real slot_length = 0.25_rt;
     Real period = 4.0_rt;
+    // Scales the velocity of the single vortex
+    Real vortex_scale = 1.0_rt;
+    // A velocity (U(x), 0, 0) of divergence expansion_rate for expansion_lo < x < expansion_hi and
+    // zero elsewhere, added to that of the potential (see expansion_velocity)
+    Real expansion_rate = 0.0_rt;
+    Real expansion_lo = 0.0_rt;
+    Real expansion_hi = 0.0_rt;
 };
+
+// U(x) = expansion_rate * clamp(x - expansion_lo, 0, expansion_hi - expansion_lo). As a function of x
+// alone, its face values give the discrete divergence (U(x_{i+1/2}) - U(x_{i-1/2})) / dx: exactly 0 in
+// the cells outside the band, expansion_rate in those inside it if its ends lie on faces, and the same
+// on every level.
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE Real
+expansion_velocity (Real x, ProbParm const& p) noexcept
+{
+    return p.expansion_rate * Clamp(x - p.expansion_lo, 0.0_rt, p.expansion_hi - p.expansion_lo);
+}
 
 // The vector potential of the prescribed velocity. Back to the initial shape at t = period. It is
 // its value at t = 0 times time_factor(t), so that the velocity is too.
@@ -46,7 +63,7 @@ struct Potential
             const Real omega = 2.0_rt * pi / p.period;
             A[2] = -0.5_rt * omega * ((x[0] - 0.5_rt) * (x[0] - 0.5_rt) + (x[1] - 0.5_rt) * (x[1] - 0.5_rt));
         } else if (p.type == Prob::Vortex) {
-            const Real ct = time_factor(time);
+            const Real ct = time_factor(time) * p.vortex_scale;
             const Real sx2 = std::sin(pi * x[0]) * std::sin(pi * x[0]);
             const Real sy2 = std::sin(pi * x[1]) * std::sin(pi * x[1]);
 #if AMREX_SPACEDIM == 2
