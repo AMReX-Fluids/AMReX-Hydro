@@ -23,7 +23,8 @@ using Point = GpuArray<Real, 3>;
 // Off the symmetry points of the grid
 constexpr Point drop_center{0.51_rt, 0.493_rt, 0.487_rt};
 
-void fill_drop (MultiFab& F, Geometry const& geom, Point const& c)
+//! The drop of center c and radius r, or the ring between it and the radius rin
+void fill_drop (MultiFab& F, Geometry const& geom, Point const& c, Real r = radius, Real rin = -1.0_rt)
 {
     const auto gd = geom.data();
     auto const& F_ma = F.arrays();
@@ -31,37 +32,42 @@ void fill_drop (MultiFab& F, Geometry const& geom, Point const& c)
         F_ma[box_no](i, j, k) = PLIC::smooth_cell_fraction(i, j, k, gd,
             [=] (Real x, Real y, Real z) noexcept {
                 amrex::ignore_unused(z);
-                return radius - std::sqrt(AMREX_D_TERM((x - c[0]) * (x - c[0]), + (y - c[1]) * (y - c[1]),
-                                                       + (z - c[2]) * (z - c[2])));
+                const Real d = std::sqrt(AMREX_D_TERM((x - c[0]) * (x - c[0]), + (y - c[1]) * (y - c[1]),
+                                                      + (z - c[2]) * (z - c[2])));
+                return amrex::min(r - d, d - rin);
             }, 4);
     });
     Gpu::streamSynchronize();
 }
 
-Faces make_faces (BoxArray const& ba, DistributionMapping const& dm, int ngrow, Real val = 0.0_rt)
+//! F = f(i, j, k), periodic over n cells. f is a device lambda.
+template <typename Fn>
+void fill_cells (MultiFab& F, int n, Fn const& f)
+{
+    auto const& F_ma = F.arrays();
+    ParallelFor(F, F.nGrowVect(), [=] AMREX_GPU_DEVICE (int box_no, int i, int j, int k) noexcept {
+        F_ma[box_no](i, j, k) = f((i + n) % n, (j + n) % n, (k + n) % n);
+    });
+    Gpu::streamSynchronize();
+}
+
+Faces make_faces (BoxArray const& ba, DistributionMapping const& dm)
 {
     Faces f;
     for (int dir = 0; dir < AMREX_SPACEDIM; ++dir) {
-        f[dir].define(convert(ba, IntVect::TheDimensionVector(dir)), dm, 1, ngrow);
-        f[dir].setVal(val);
+        f[dir].define(convert(ba, IntVect::TheDimensionVector(dir)), dm, 1, 0);
     }
     return f;
 }
 
-Real max_abs (Faces const& u)
-{
-    Real m = 0.0_rt;
-    for (auto const& f : u) { m = amrex::max(m, f.norm0()); }
-    return m;
-}
-
+//! A level of n^dim cells with sigma = 1, and F and kappa to fill
 struct Level {
     Geometry geom;
     BoxArray ba;
     DistributionMapping dm;
     MultiFab F, kappa, sigma;
 
-    Level (int n, IntVect const& periodic, int max_size, Point const& c = drop_center)
+    Level (int n, IntVect const& periodic, int max_size)
         : geom(unit_geometry(n, periodic)), ba(geom.Domain())
     {
         ba.maxSize(max_size);
@@ -70,7 +76,6 @@ struct Level {
         kappa.define(ba, dm, 1, 1);
         sigma.define(ba, dm, 1, 1);
         sigma.setVal(1.0_rt);
-        fill_drop(F, geom, c);
     }
 };
 
@@ -101,6 +106,7 @@ std::pair<Real, Real> curvature_error (Level const& l, Box const& region)
 Real curvature_error (int n)
 {
     Level l(n, IntVect(1), 16);
+    fill_drop(l.F, l.geom, drop_center);
     PLIC::ComputeCurvature(l.kappa, l.F, l.geom, uniform_bc(BCType::int_dir));
     return curvature_error(l, l.geom.Domain()).first;
 }
@@ -144,7 +150,8 @@ void check_wall_curvature ()
 {
     constexpr int n = 64;
     for (const Real offset : {0.0_rt, 0.4_rt, -0.4_rt}) {
-        Level l(n, IntVect(0), 16, {offset * radius, drop_center[1], drop_center[2]});
+        Level l(n, IntVect(0), 16);
+        fill_drop(l.F, l.geom, {offset * radius, drop_center[1], drop_center[2]});
         const BCRec bc = uniform_bc(BCType::foextrap);
         PLIC::FillWallGhosts(l.F, l.geom, bc, "myc_height");
         PLIC::ComputeCurvature(l.kappa, l.F, l.geom, bc);
@@ -173,17 +180,7 @@ void check_curvature_layout ()
         MultiFab ref;
         for (const int max_size : {n, 8}) {
             Level l(n, IntVect(0), max_size);
-            const auto gd = l.geom.data();
-            auto const& F_ma = l.F.arrays();
-            ParallelFor(l.F, l.F.nGrowVect(), [=] AMREX_GPU_DEVICE (int box_no, int i, int j, int k) noexcept {
-                F_ma[box_no](i, j, k) = PLIC::smooth_cell_fraction(i, j, k, gd,
-                    [=] (Real x, Real y, Real z) noexcept {
-                        amrex::ignore_unused(z);
-                        return r - std::sqrt(AMREX_D_TERM((x - c[0]) * (x - c[0]), + (y - c[1]) * (y - c[1]),
-                                                          + (z - c[2]) * (z - c[2])));
-                    }, 4);
-            });
-            Gpu::streamSynchronize();
+            fill_drop(l.F, l.geom, c, r);
             const BCRec bc = uniform_bc(BCType::foextrap);
             PLIC::FillWallGhosts(l.F, l.geom, bc, "myc_height");
             PLIC::ComputeCurvature(l.kappa, l.F, l.geom, bc);
@@ -206,38 +203,28 @@ void check_thin ()
     constexpr int n = 16;
     Level l(n, IntVect(1), 8);
     const BCRec bc = uniform_bc(BCType::int_dir);
-    const auto curvature_of = [&] (auto const& f) {
-        auto const& F_ma = l.F.arrays();
-        ParallelFor(l.F, l.F.nGrowVect(), [=] AMREX_GPU_DEVICE (int box_no, int i, int j, int k) noexcept {
-            // Periodic
-            F_ma[box_no](i, j, k) = f((i + n) % n, (j + n) % n, (k + n) % n);
-        });
-        Gpu::streamSynchronize();
-        PLIC::ComputeCurvature(l.kappa, l.F, l.geom, bc);
-    };
     for (const Real f : {0.3_rt, 0.5_rt, 0.9_rt, 1.0_rt}) {
         for (const bool gas : {false, true}) {
-            curvature_of([=] AMREX_GPU_DEVICE (int, int j, int) noexcept {
+            fill_cells(l.F, n, [=] AMREX_GPU_DEVICE (int, int j, int) noexcept -> Real {
                 const Real v = (j == 8) ? f : 0.0_rt;
                 return gas ? 1.0_rt - v : v;
             });
+            PLIC::ComputeCurvature(l.kappa, l.F, l.geom, bc);
             check(l.kappa.norm0() < roundoff_tol * n, "a flat film one cell thick has no curvature");
         }
     }
-    curvature_of([=] AMREX_GPU_DEVICE (int, int j, int) noexcept {
+    fill_cells(l.F, n, [=] AMREX_GPU_DEVICE (int, int j, int) noexcept -> Real {
         return (j == 8 || j == 9) ? 0.4_rt : 0.0_rt;
     });
-    Real err = 0.0_rt;
-    for (MFIter mfi(l.kappa); mfi.isValid(); ++mfi) {
-        const Box b = mfi.validbox() & Box(IntVect(AMREX_D_DECL(0, 8, 0)), IntVect(AMREX_D_DECL(n - 1, 9, n - 1)));
-        if (b.ok()) { err = amrex::max(err, l.kappa[mfi].norm<RunOn::Device>(b, 0, 0, 1)); }
-    }
-    ParallelDescriptor::ReduceRealMax(err);
-    check(err < roundoff_tol * n, "a flat film two cells thick has no curvature");
-    curvature_of([=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
+    PLIC::ComputeCurvature(l.kappa, l.F, l.geom, bc);
+    const Box film(IntVect(AMREX_D_DECL(0, 8, 0)), IntVect(AMREX_D_DECL(n - 1, 9, n - 1)));
+    check(max_abs(l.kappa, [=] (Box const& valid, Box const&) { return Vector<Box>{valid & film}; }) < roundoff_tol * n,
+          "a flat film two cells thick has no curvature");
+    fill_cells(l.F, n, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept -> Real {
         amrex::ignore_unused(k);
         return (AMREX_D_TERM(i == 8, && j == 8, && k == 8)) ? 0.6_rt : 0.0_rt;
     });
+    PLIC::ComputeCurvature(l.kappa, l.F, l.geom, bc);
     check(std::abs(l.kappa.max(0) - static_cast<Real>((AMREX_SPACEDIM - 1) * n)) < roundoff_tol * n &&
               l.kappa.min(0) >= -roundoff_tol * n,
           "a drop of one cell has the largest curvature of the grid");
@@ -251,39 +238,19 @@ void check_symmetry ()
     Level l(n, IntVect(1), n);
     for (const Real thickness : {0.0_rt, 0.7_rt, 1.5_rt}) {
         for (const Real rcells : {1.3_rt, 2.6_rt, 6.2_rt, 11.4_rt}) {
-            const auto gd = l.geom.data();
-            const Real r0 = rcells / static_cast<Real>(n);
-            const Real rin = (thickness > 0.0_rt) ? r0 - thickness / static_cast<Real>(n) : -1.0_rt;
-            auto const& F_ma = l.F.arrays();
-            ParallelFor(l.F, l.F.nGrowVect(), [=] AMREX_GPU_DEVICE (int box_no, int i, int j, int k) noexcept {
-                F_ma[box_no](i, j, k) = PLIC::smooth_cell_fraction(i, j, k, gd,
-                    [=] (Real x, Real y, Real z) noexcept {
-                        amrex::ignore_unused(z);
-                        const Real d = std::sqrt(AMREX_D_TERM((x - 0.5_rt) * (x - 0.5_rt), + (y - 0.5_rt) * (y - 0.5_rt),
-                                                              + (z - 0.5_rt) * (z - 0.5_rt)));
-                        return amrex::min(r0 - d, d - rin);
-                    }, 4);
-            });
-            Gpu::streamSynchronize();
+            const Real r = rcells / static_cast<Real>(n);
+            const Real rin = (thickness > 0.0_rt) ? r - thickness / static_cast<Real>(n) : -1.0_rt;
+            fill_drop(l.F, l.geom, {0.5_rt, 0.5_rt, 0.5_rt}, r, rin);
             PLIC::ComputeCurvature(l.kappa, l.F, l.geom, uniform_bc(BCType::int_dir));
-            Real err = 0.0_rt;
-            for (int m = 0; m < 2 * AMREX_SPACEDIM - 1; ++m) {
-                // Reflected in direction m, then with axes 0 and m - dim + 1 exchanged
-                err = amrex::max(err, max_over(l.kappa, [] (Box const& valid, Box const&) { return Vector<Box>{valid}; },
-                    [=] AMREX_GPU_DEVICE (Array4<Real const> const& a, int i, int j, int k) noexcept {
-                        IntVect iv(AMREX_D_DECL(i, j, k));
-                        if (m < AMREX_SPACEDIM) {
-                            iv[m] = n - 1 - iv[m];
-                        } else {
-                            const int t = iv[0];
-                            iv[0] = iv[m - AMREX_SPACEDIM + 1];
-                            iv[m - AMREX_SPACEDIM + 1] = t;
-                        }
-                        return std::abs(a(i, j, k) - a(iv)) / static_cast<Real>(n);
-                    }));
+            for (Symmetry const& sym : symmetries) {
+                const Real err = max_over(l.kappa, valid_only,
+                    [=] AMREX_GPU_DEVICE (Array4<Real const> const& a, int i, int j, int k) noexcept -> Real {
+                        const IntVect iv(AMREX_D_DECL(i, j, k));
+                        return std::abs(a(i, j, k) - a(sym.cell(iv, n))) / static_cast<Real>(n);
+                    });
+                check(err < 1.0e3_rt * roundoff_tol, "the curvature is the same after " + std::string(sym.name) + ": radius "
+                          + std::to_string(rcells) + ", thickness " + std::to_string(thickness) + " cells (0: a drop)");
             }
-            check(err < 1.0e3_rt * roundoff_tol, "the curvature is symmetric, for a radius of " + std::to_string(rcells)
-                      + " cells and a thickness of " + std::to_string(thickness) + " (0: a drop), error " + std::to_string(err));
         }
     }
 }
@@ -292,8 +259,9 @@ void check_symmetry ()
 void check_balance ()
 {
     Level l(32, IntVect(0), 16);
+    fill_drop(l.F, l.geom, drop_center);
     l.kappa.setVal(5.0_rt);
-    Faces force = make_faces(l.ba, l.dm, 0);
+    Faces force = make_faces(l.ba, l.dm);
     PLIC::ComputeSurfaceForce(GetArrOfPtrs(force), l.F, l.kappa, l.sigma, l.geom);
     Real err = 0.0_rt;
     for (int dir = 0; dir < AMREX_SPACEDIM; ++dir) {
@@ -312,7 +280,9 @@ void check_balance ()
 
     l.sigma.setVal(0.0_rt);
     PLIC::ComputeSurfaceForce(GetArrOfPtrs(force), l.F, l.kappa, l.sigma, l.geom);
-    check(max_abs(force) == 0.0_rt, "no force where sigma is zero");
+    err = 0.0_rt;
+    for (auto const& f : force) { err = amrex::max(err, f.norm0()); }
+    check(err == 0.0_rt, "no force where sigma is zero");
 }
 
 // Net force on a drop with sigma linear in x, relative to that of the Marangoni term alone: zero, as
@@ -320,6 +290,7 @@ void check_balance ()
 Real marangoni_net_force (int n)
 {
     Level l(n, IntVect(0), 16);
+    fill_drop(l.F, l.geom, drop_center);
     PLIC::ComputeCurvature(l.kappa, l.F, l.geom, uniform_bc(BCType::foextrap));
     constexpr Real slope = 0.5_rt;
     const auto gd = l.geom.data();
@@ -328,7 +299,7 @@ Real marangoni_net_force (int n)
         s_ma[box_no](i, j, k) = 1.0_rt + slope * (static_cast<Real>(i) + 0.5_rt) * gd.CellSize(0);
     });
     Gpu::streamSynchronize();
-    Faces force = make_faces(l.ba, l.dm, 0);
+    Faces force = make_faces(l.ba, l.dm);
     PLIC::ComputeSurfaceForce(GetArrOfPtrs(force), l.F, l.kappa, l.sigma, l.geom);
     const Real dv = AMREX_D_TERM(gd.CellSize(0), * gd.CellSize(1), * gd.CellSize(2));
     // The mean of (I - nn)_xx over the circle or sphere, times its area
@@ -350,22 +321,20 @@ void check_marangoni_edge ()
         s_ma[box_no](i, j, k) = (j < 11) ? 1.0_rt + 0.1_rt * static_cast<Real>(j) : 0.0_rt;
     });
     Gpu::streamSynchronize();
-    Faces force = make_faces(l.ba, l.dm, 0);
+    Faces force = make_faces(l.ba, l.dm);
     PLIC::ComputeSurfaceForce(GetArrOfPtrs(force), l.F, l.kappa, l.sigma, l.geom);
     // grad_s(sigma) |grad F| on the y-faces: the sum over x of |grad F| is 1 / dx
     const Real dxinv = l.geom.InvCellSize(0);
     const Real exact = 0.1_rt * dxinv * dxinv;
     Real err = 0.0_rt;
+    // On one box, as the boxes share faces
+    const Box faces = surroundingNodes(l.geom.Domain(), 1);
+    MultiFab one(BoxArray(faces), DistributionMapping(Vector<int>{0}), 1, 0);
+    one.ParallelCopy(force[1]);
+    const auto row = sumToLine(one, 0, 1, faces, 1);
+    const Real nz = static_cast<Real>(faces.numPts()) / static_cast<Real>(n * (n + 1));
     for (int j = 1; j < n; ++j) {
-        Box row = surroundingNodes(l.geom.Domain(), 1);
-        row.setRange(1, j);
-        MultiFab one(BoxArray(l.geom.Domain()).convert(IntVect::TheDimensionVector(1)), DistributionMapping(Vector<int>{0}), 1, 0);
-        one.ParallelCopy(force[1]);
-        Real sum = 0.0_rt;
-        for (MFIter mfi(one); mfi.isValid(); ++mfi) { sum = one[mfi].sum<RunOn::Device>(row, 0, 1); }
-        ParallelDescriptor::ReduceRealSum(sum);
-        sum *= static_cast<Real>(n) / static_cast<Real>(row.numPts());
-        err = amrex::max(err, std::abs(sum - ((j < 11) ? exact : 0.0_rt)) / exact);
+        err = amrex::max(err, std::abs(row[j] / nz - ((j < 11) ? exact : 0.0_rt)) / exact);
     }
     // The interface has no gradient of sigma across it, so no force along x
     err = amrex::max(err, force[0].norm0() / exact);

@@ -4,7 +4,7 @@
  * Surface tension on the MAC faces, for a balanced-force projection: the interface curvature and the
  * surface force.
  *
- * Requires Cartesian coordinates and cubic cells, and has no embedded boundary support.
+ * Requires Cartesian coordinates, and cubic cells for the curvature, and has no embedded boundary support.
  *
  * \addtogroup PLIC
  *  @{
@@ -24,17 +24,13 @@ namespace PLIC {
  * \brief Interface curvature, the sum of the principal curvatures, positive for a drop (liquid inside)
  *        so that p_l - p_g = sigma kappa, in the cells of PLIC::interface_band and zero elsewhere.
  *
- * In order of preference: the height-function curvature (cell_height_curvature), second-order; that of
- * a film, filament or drop one cell thick (thin_structure_curvature); the
- * average of the height-function curvatures of the 3^dim, then 5^dim, neighbors that have one and face the
- * same way; a least-squares paraboloid through
- * the height and PLIC points of the 3^dim cells (parabolic_curvature; Popinet, JCP 228, 2009);
- * the divergence of the normal, for structures too small for the rest. All are limited to
- * (dim - 1) / dx, the curvature of a drop of a radius of one cell. The ghost cells that other boxes
- * of the level hold take their values, so that a face sees one curvature from either side.
+ * That of the height functions, second-order, where they are defined, and otherwise the first defined of a
+ * chain of fallbacks: see the documentation (PLIC, surface tension). It is limited to (dim - 1) / dx.
  *
  * Where FillWallGhosts extends the interface (walls and outflows), no curvature is taken across the
- * domain face: a cell next to it takes that of its neighbors inside, first-order. The contact angle is free.
+ * domain face: a cell next to it takes that of its neighbors inside, first-order. The contact angle
+ * is free. The ghost cells that other boxes of the level hold take their values, so that a face sees
+ * one curvature from either side.
  *
  * \param kappa  output, 1 component, in the valid and first ghost cells: at least 1 ghost cell,
  *               on the boxes of F
@@ -48,8 +44,8 @@ void ComputeCurvature (amrex::MultiFab& kappa, amrex::MultiFab const& F, amrex::
 /**
  * \brief Surface force per unit volume on the faces, sigma kappa_f (F_i - F_{i-1}) / dx plus the
  *        gradient of sigma along the interface, grad_s(sigma) |grad F|. The first is in the
- *        balanced-force form (Francois et al., JCP 213, 2006): the two-point gradient of the face
- *        pressure gradient of a MAC projection, which balances it exactly for a uniform sigma kappa.
+ *        balanced-force form (Francois et al., JCP 213, 2006): the two-point difference that a MAC
+ *        projection uses for the pressure, which balances it exactly for a uniform sigma kappa.
  *
  * kappa_f is taken from the mixed cells on either side: their average when both are, or when none is,
  * and that of the mixed one otherwise. The second (Marangoni) is zero for a uniform sigma.

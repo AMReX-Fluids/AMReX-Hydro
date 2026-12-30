@@ -552,7 +552,7 @@ Surface tension
 ---------------
 
 The library gives the interface curvature and the surface force on the MAC faces. As for the rest of
-the library, the solver owns the time integration. Both require cubic cells.
+the library, the solver owns the time integration. The curvature requires cubic cells.
 
 Curvature (API ref. `PLIC::ComputeCurvature <https://amrex-fluids.github.io/amrex-hydro/Doxygen/html/namespacePLIC.html>`__)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -834,7 +834,7 @@ Limitations
   coarse/fine boundaries.
 - **Contact lines.** At a wall the contact line is free: there is no prescribed static or dynamic
   contact angle.
-- **Surface tension.** Cubic cells only. The surface force does not conserve momentum to round-off, and
+- **Surface tension.** The curvature needs cubic cells. The surface force does not conserve momentum to round-off, and
   the curvature of a drop is in error by about 3% at 4 cells per radius and 15 to 30% at 2
   (:ref:`plic-surface-tension`).
 - **Momentum through HydroUtils.** ``advection_type = "PLIC"`` advects :math:`F` only; a solver

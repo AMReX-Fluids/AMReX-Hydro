@@ -513,6 +513,44 @@ struct HeightFunctionMYC {
 static_assert(wall_nsearch >= 2 * HeightFunctionMYC::stencil + 1,
               "wall_nsearch must cover the stencil of HeightFunctionMYC: see its comment");
 
+//! The scan of the lines through a cell, the axes and the diagonals: scan_lines
+struct LineScan {
+    static constexpr int nlines = (AMREX_D_TERM(3, *3, *3)) / 2;
+    int ngas = 0;    //!< lines whose neighbors on both sides are pure gas
+    int nliquid = 0; //!< and pure liquid
+    bool thin = false; //!< see thin_structure
+};
+
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE LineScan scan_lines(const int i,
+                                                             const int j,
+                                                             const int k,
+                                                             amrex::Array4<amrex::Real const> const& F) {
+    amrex::ignore_unused(k);
+    const amrex::IntVect iv(AMREX_D_DECL(i, j, k));
+    const amrex::Real fc = F(iv);
+    LineScan r;
+    amrex::Real depth = 0.0_rt;
+    amrex::Real slope = 0.0_rt;
+    // The lines through the cell: the offsets e in {-1, 0, 1}^dim after the center in lexicographic
+    // order, one of each pair +-e
+    for (int o = LineScan::nlines + 1; o <= 2 * LineScan::nlines; ++o) {
+        const amrex::IntVect e(AMREX_D_DECL(o % 3 - 1, (o / 3) % 3 - 1, o / 9 - 1));
+        const amrex::Real fp = F(iv + e);
+        const amrex::Real fm = F(iv - e);
+        // Pure as at the ends of a height column
+        const bool gas = fp <= hf_pure_tol && fm <= hf_pure_tol;
+        const bool liquid = fp >= 1.0_rt - hf_pure_tol && fm >= 1.0_rt - hf_pure_tol;
+        r.ngas += static_cast<int>(gas);
+        r.nliquid += static_cast<int>(liquid);
+        if (gas || liquid) {
+            depth = amrex::max(depth, amrex::min(std::abs(fp - fc), std::abs(fm - fc)));
+        }
+        slope = amrex::max(slope, 0.5_rt * std::abs(fp - fm));
+    }
+    r.thin = depth > 8.0_rt * slope;
+    return r;
+}
+
 /**
  * \brief Whether cell (i,j,k) lies on a structure one cell thick (a film, a gap, a filament or a
  *        drop), where the gradient is noise and the normal comes from the Hessian instead
@@ -525,27 +563,7 @@ AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE bool thin_structure(const int i,
                                                              const int j,
                                                              const int k,
                                                              amrex::Array4<amrex::Real const> const& F) {
-    amrex::ignore_unused(k);
-    const amrex::IntVect iv(AMREX_D_DECL(i, j, k));
-    const amrex::Real fc = F(iv);
-    amrex::Real depth = 0.0_rt;
-    amrex::Real slope = 0.0_rt;
-    // The lines through the cell: the offsets e in {-1, 0, 1}^dim after the center in lexicographic
-    // order, one of each pair +-e
-    constexpr int noff = AMREX_D_TERM(3, *3, *3);
-    for (int o = noff / 2 + 1; o < noff; ++o) {
-        const amrex::IntVect e(AMREX_D_DECL(o % 3 - 1, (o / 3) % 3 - 1, o / 9 - 1));
-        const amrex::Real fp = F(iv + e);
-        const amrex::Real fm = F(iv - e);
-        // Pure as at the ends of a height column
-        const bool gas = fp <= hf_pure_tol && fm <= hf_pure_tol;
-        const bool liquid = fp >= 1.0_rt - hf_pure_tol && fm >= 1.0_rt - hf_pure_tol;
-        if (gas || liquid) {
-            depth = amrex::max(depth, amrex::min(std::abs(fp - fc), std::abs(fm - fc)));
-        }
-        slope = amrex::max(slope, 0.5_rt * std::abs(fp - fm));
-    }
-    return depth > 8.0_rt * slope;
+    return scan_lines(i, j, k, F).thin;
 }
 
 /**

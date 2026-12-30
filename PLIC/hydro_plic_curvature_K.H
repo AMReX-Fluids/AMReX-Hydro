@@ -2,8 +2,7 @@
  * \file hydro_plic_curvature_K.H
  *
  * Interface curvature kernels: height functions, and the fallbacks where no height function is
- * defined. Used by PLIC::ComputeCurvature (hydro_plic_surface_tension.H). Also the initialization of
- * curved interfaces that a height-function curvature needs (smooth_cell_fraction).
+ * defined. Used by PLIC::ComputeCurvature (hydro_plic_surface_tension.H).
  *
  * \addtogroup PLIC
  *  @{
@@ -17,7 +16,6 @@
 
 #include <AMReX_Array4.H>
 #include <AMReX_Box.H>
-#include <AMReX_Geometry.H>
 #include <AMReX_REAL.H>
 
 #include <cmath>
@@ -25,6 +23,26 @@
 namespace PLIC {
 
 using namespace amrex::literals;
+
+//! Two unit or L1-normalized normals face the same way if their product is above this: above
+//! round-off, so that a normal along the interface does not count
+inline constexpr amrex::Real facing_tol = 1.0e-4_rt;
+
+//! The curvature of an interface at the height H(x, y) above its tangential plane, the liquid below,
+//! from the derivatives of H: minus the divergence of its slope over the arc length. In 2D those in y are 0.
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE amrex::Real
+graph_curvature(
+  const amrex::Real Hx,
+  const amrex::Real Hy,
+  const amrex::Real Hxx,
+  const amrex::Real Hyy,
+  const amrex::Real Hxy)
+{
+  const amrex::Real g = 1.0_rt + Hx * Hx + Hy * Hy;
+  return -(Hxx * (1.0_rt + Hy * Hy) + Hyy * (1.0_rt + Hx * Hx) -
+           2.0_rt * Hxy * Hx * Hy) /
+         (g * std::sqrt(g));
+}
 
 /**
  * \brief height_column centered on cell c, for the curvature: also false where it would take
@@ -44,9 +62,11 @@ data_column(
   if (!data.contains(c)) {
     return false;
   }
-  for (int s = -hf_half; s <= hf_half; ++s) {
-    if (is_mixed(F(c + s * ed)) && !data.contains(c + s * ed)) {
-      return false;
+  if (!data.contains(c - hf_half * ed) || !data.contains(c + hf_half * ed)) {
+    for (int s = -hf_half; s <= hf_half; ++s) {
+      if (is_mixed(F(c + s * ed)) && !data.contains(c + s * ed)) {
+        return false;
+      }
     }
   }
   return height_column(c, ed, sigma, 0, F, H);
@@ -100,8 +120,7 @@ height_curvature(
   }
   const amrex::Real Hx = 0.5_rt * (Hp - Hm);
   const amrex::Real Hxx = Hp - 2.0_rt * H0 + Hm;
-  const amrex::Real g = 1.0_rt + Hx * Hx;
-  kappa = -Hxx / (g * std::sqrt(g)) * dxinv;
+  kappa = graph_curvature(Hx, 0.0_rt, Hxx, 0.0_rt, 0.0_rt) * dxinv;
 #else
   const amrex::IntVect e1 = amrex::IntVect::TheDimensionVector((d + 1) % 3);
   const amrex::IntVect e2 = amrex::IntVect::TheDimensionVector((d + 2) % 3);
@@ -118,10 +137,7 @@ height_curvature(
   const amrex::Real Hxx = H[2][1] - 2.0_rt * H[1][1] + H[0][1];
   const amrex::Real Hyy = H[1][2] - 2.0_rt * H[1][1] + H[1][0];
   const amrex::Real Hxy = 0.25_rt * (H[2][2] - H[2][0] - H[0][2] + H[0][0]);
-  const amrex::Real g = 1.0_rt + Hx * Hx + Hy * Hy;
-  kappa = -(Hxx * (1.0_rt + Hy * Hy) + Hyy * (1.0_rt + Hx * Hx) -
-            2.0_rt * Hxy * Hx * Hy) /
-          (g * std::sqrt(g)) * dxinv;
+  kappa = graph_curvature(Hx, Hy, Hxx, Hyy, Hxy) * dxinv;
 #endif
   return true;
 }
@@ -176,34 +192,19 @@ cell_height_curvature(
 }
 
 /**
- * \brief Curvature of a structure one cell thick (thin_structure), in units of
- *        1/dx: 0 for a film, whose two sides cancel, 1 for a filament and
- *        2 for a drop in 3D, 1 for a drop in 2D, as if of a radius of one cell,
- *        and the opposite for gas in liquid. The kind follows from the number
- *        of lines through the cell (axes and diagonals) along which the structure continues:
+ * \brief Curvature of a structure one cell thick, from the scan of its cell
+ *        (scan_lines), in units of 1/dx: 0 for a film, whose two sides cancel,
+ *        1 for a filament and 2 for a drop in 3D, 1 for a drop in 2D, as if of
+ *        a radius of one cell, and the opposite for gas in liquid. The kind
+ *        follows from the number of lines along which the structure continues:
  *        none for a drop, one for a filament along a grid line.
  */
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE amrex::Real
-thin_structure_curvature(
-  const int i, const int j, const int k, amrex::Array4<amrex::Real const> const& F)
+thin_structure_curvature(LineScan const& scan)
 {
-  amrex::ignore_unused(k);
-  const amrex::IntVect iv(AMREX_D_DECL(i, j, k));
-  constexpr int noff = AMREX_D_TERM(3, *3, *3);
-  int ngas = 0;
-  int nliquid = 0;
-  for (int o = noff / 2 + 1; o < noff; ++o) {
-    const amrex::IntVect e(
-      AMREX_D_DECL(o % 3 - 1, (o / 3) % 3 - 1, o / 9 - 1));
-    const amrex::Real fp = F(iv + e);
-    const amrex::Real fm = F(iv - e);
-    ngas += static_cast<int>(fp <= hf_pure_tol && fm <= hf_pure_tol);
-    nliquid += static_cast<int>(
-      fp >= 1.0_rt - hf_pure_tol && fm >= 1.0_rt - hf_pure_tol);
-  }
-  const int along = noff / 2 - amrex::max(ngas, nliquid);
+  const int along = LineScan::nlines - amrex::max(scan.ngas, scan.nliquid);
   const int nk = amrex::max(0, AMREX_SPACEDIM - 1 - along);
-  return static_cast<amrex::Real>((ngas >= nliquid) ? nk : -nk);
+  return static_cast<amrex::Real>((scan.ngas >= scan.nliquid) ? nk : -nk);
 }
 
 /**
@@ -255,24 +256,16 @@ normal_divergence_curvature(
     };
   amrex::Real div = 0.0_rt;
   amrex::Real n[3];
-#if AMREX_SPACEDIM == 2
+  constexpr int nc = (AMREX_SPACEDIM == 3) ? 2 : 1;
   for (int a = 0; a < 2; ++a) {
     for (int b = 0; b < 2; ++b) {
-      node_normal(a, b, 0, n);
-      div += 0.5_rt * ((2 * a - 1) * n[0] + (2 * b - 1) * n[1]);
-    }
-  }
-#else
-  for (int a = 0; a < 2; ++a) {
-    for (int b = 0; b < 2; ++b) {
-      for (int c = 0; c < 2; ++c) {
+      for (int c = 0; c < nc; ++c) {
         node_normal(a, b, c, n);
-        div += 0.25_rt *
+        div += (0.5_rt / nc) *
                ((2 * a - 1) * n[0] + (2 * b - 1) * n[1] + (2 * c - 1) * n[2]);
       }
     }
   }
-#endif
   return -div * dxinv;
 }
 
@@ -282,8 +275,9 @@ normal_divergence_curvature(
  *        puts the interface within cell (i,j,k), returns true with z, the
  *        offset of the interface from the cell center along d in cell units,
  *        and s = +1 (liquid below, the normal out of the liquid along +d) or
- *        -1. Takes no interface from beyond the cells data (data_column).  Second-order accurate for a smooth interface whose slope
- *        relative to d is at most 1.  Reads hf_half cells along d.
+ *        -1.  Takes no interface from beyond the cells data (data_column).
+ *        Second-order accurate for a smooth interface whose slope relative to d
+ *        is at most 1.  Reads hf_half cells along d.
  */
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE bool
 height_point(
@@ -306,6 +300,48 @@ height_point(
   }
   z = s * (H - (hf_half + 0.5_rt));
   return std::abs(z) <= 0.5_rt;
+}
+
+/**
+ * \brief Solve the N equations of the augmented matrix M by Gaussian
+ *        elimination with partial pivoting.  Returns false if a pivot is below
+ *        pivot_min.
+ */
+template <int N>
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE bool
+solve_pivoted(
+  amrex::Real (&M)[N][N + 1], const amrex::Real pivot_min, amrex::Real (&x)[N])
+{
+  for (int col = 0; col < N; ++col) {
+    int piv = col;
+    for (int r = col + 1; r < N; ++r) {
+      if (std::abs(M[r][col]) > std::abs(M[piv][col])) {
+        piv = r;
+      }
+    }
+    if (std::abs(M[piv][col]) < pivot_min) {
+      return false;
+    }
+    if (piv != col) {
+      for (int q = 0; q <= N; ++q) {
+        amrex::Swap(M[col][q], M[piv][q]);
+      }
+    }
+    for (int r = col + 1; r < N; ++r) {
+      const amrex::Real f = M[r][col] / M[col][col];
+      for (int q = col; q <= N; ++q) {
+        M[r][q] -= f * M[col][q];
+      }
+    }
+  }
+  for (int r = N - 1; r >= 0; --r) {
+    amrex::Real sum = M[r][N];
+    for (int q = r + 1; q < N; ++q) {
+      sum -= M[r][q] * x[q];
+    }
+    x[r] = sum / M[r][r];
+  }
+  return true;
 }
 
 /**
@@ -342,8 +378,6 @@ parabolic_curvature(
   constexpr int np = (AMREX_SPACEDIM == 2) ? 3 : 6;
   // At least twice the number of unknowns from the heights alone
   constexpr int fit_min_points = 2 * np;
-  // Above roundoff, so that a normal along the interface does not count
-  constexpr amrex::Real facing_tol = 1.0e-4_rt;
   if (!is_mixed(F(i, j, k))) {
     return false;
   }
@@ -422,12 +456,8 @@ parabolic_curvature(
     ++npts;
   };
   // Height points
-#if AMREX_SPACEDIM == 3
-  for (int c = -1; c <= 1; ++c) {
-#else
-  {
-    constexpr int c = 0;
-#endif
+  constexpr int nk = (AMREX_SPACEDIM == 3) ? 1 : 0;
+  for (int c = -nk; c <= nk; ++c) {
     for (int b = -1; b <= 1; ++b) {
       for (int a = -1; a <= 1; ++a) {
         for (int d = 0; d < AMREX_SPACEDIM; ++d) {
@@ -448,12 +478,7 @@ parabolic_curvature(
   }
   // PLIC points when the heights are too few
   if (npts < fit_min_points) {
-#if AMREX_SPACEDIM == 3
-    for (int c = -1; c <= 1; ++c) {
-#else
-    {
-      constexpr int c = 0;
-#endif
+    for (int c = -nk; c <= nk; ++c) {
       for (int b = -1; b <= 1; ++b) {
         for (int a = -1; a <= 1; ++a) {
           if (
@@ -477,127 +502,18 @@ parabolic_curvature(
   if (npts < ((AMREX_SPACEDIM == 2) ? np : np + 1)) {
     return false;
   }
-  // Gaussian elimination with partial pivoting; a small pivot relative to
-  // the number of points means the points do not determine the fit
-  const amrex::Real pivot_min = 1.0e-3_rt * static_cast<amrex::Real>(npts);
-  for (int col = 0; col < np; ++col) {
-    int piv = col;
-    for (int r = col + 1; r < np; ++r) {
-      if (std::abs(M[r][col]) > std::abs(M[piv][col])) {
-        piv = r;
-      }
-    }
-    if (std::abs(M[piv][col]) < pivot_min) {
-      return false;
-    }
-    if (piv != col) {
-      for (int q = 0; q <= np; ++q) {
-        const amrex::Real tmp = M[col][q];
-        M[col][q] = M[piv][q];
-        M[piv][q] = tmp;
-      }
-    }
-    for (int r = col + 1; r < np; ++r) {
-      const amrex::Real f = M[r][col] / M[col][col];
-      for (int q = col; q <= np; ++q) {
-        M[r][q] -= f * M[col][q];
-      }
-    }
-  }
+  // A small pivot relative to the number of points means that they do not
+  // determine the fit
   amrex::Real cf[np];
-  for (int r = np - 1; r >= 0; --r) {
-    amrex::Real sum = M[r][np];
-    for (int q = r + 1; q < np; ++q) {
-      sum -= M[r][q] * cf[q];
-    }
-    cf[r] = sum / M[r][r];
+  if (!solve_pivoted<np>(M, 1.0e-3_rt * static_cast<amrex::Real>(npts), cf)) {
+    return false;
   }
 #if AMREX_SPACEDIM == 2
-  const amrex::Real g = 1.0_rt + cf[1] * cf[1];
-  kappa = -2.0_rt * cf[2] / (g * std::sqrt(g)) * dxinv;
+  kappa = graph_curvature(cf[1], 0.0_rt, 2.0_rt * cf[2], 0.0_rt, 0.0_rt) * dxinv;
 #else
-  const amrex::Real g = 1.0_rt + cf[1] * cf[1] + cf[2] * cf[2];
-  kappa = -(2.0_rt * cf[3] * (1.0_rt + cf[2] * cf[2]) +
-            2.0_rt * cf[4] * (1.0_rt + cf[1] * cf[1]) -
-            2.0_rt * cf[5] * cf[1] * cf[2]) /
-          (g * std::sqrt(g)) * dxinv;
+  kappa = graph_curvature(cf[1], cf[2], 2.0_rt * cf[3], 2.0_rt * cf[4], cf[5]) * dxinv;
 #endif
   return true;
-}
-
-/**
- * \brief Liquid volume fraction of cell (i,j,k) for a smooth implicit
- *        surface phi(x) > 0 inside the liquid: phi is linearized on each of
- *        the nsub^dim sub-cells (central-difference gradient) and the
- *        fraction of the sub-cell below the plane is exact
- *        (cut_volume).  The error is O(kappa h) relative per cut
- *        sub-cell and varies smoothly along the interface, whereas the
- *        sampling noise of cell_fraction, O(1/nsub^2) per cell, is
- *        amplified by 1/dx in the height-function curvature.  Intended for
- *        the initialization of curved interfaces with surface tension.
- */
-template <typename Phi>
-AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE amrex::Real
-smooth_cell_fraction(
-  const int i,
-  const int j,
-  const int k,
-  amrex::GeometryData const& geomdata,
-  Phi const& phi,
-  const int nsub = 8)
-{
-  const amrex::Real* prob_lo = geomdata.ProbLo();
-  const amrex::Real* dx = geomdata.CellSize();
-  const amrex::Real s = 1.0_rt / static_cast<amrex::Real>(nsub);
-  amrex::Real h[3] = {AMREX_D_DECL(s * dx[0], s * dx[1], s * dx[2])};
-#if AMREX_SPACEDIM == 2
-  h[2] = 0.0_rt;
-#endif
-  amrex::Real sum = 0.0_rt;
-#if AMREX_SPACEDIM == 3
-  for (int kk = 0; kk < nsub; ++kk) {
-    const amrex::Real z = prob_lo[2] + (k + (kk + 0.5_rt) * s) * dx[2];
-#else
-  amrex::ignore_unused(k);
-  {
-    const amrex::Real z = 0.0_rt;
-#endif
-    for (int jj = 0; jj < nsub; ++jj) {
-      const amrex::Real y = prob_lo[1] + (j + (jj + 0.5_rt) * s) * dx[1];
-      for (int ii = 0; ii < nsub; ++ii) {
-        const amrex::Real x = prob_lo[0] + (i + (ii + 0.5_rt) * s) * dx[0];
-        const amrex::Real pc = phi(x, y, z);
-        // Gradient by central differences over a fraction of the sub-cell,
-        // well above the round-off of the coordinates
-        constexpr amrex::Real eps =
-          (sizeof(amrex::Real) == 4) ? 0.5_rt : 1.0e-3_rt;
-        amrex::Real m[3] = {0.0_rt, 0.0_rt, 0.0_rt};
-        m[0] = -(phi(x + eps * h[0], y, z) - phi(x - eps * h[0], y, z)) /
-               (2.0_rt * eps);
-        m[1] = -(phi(x, y + eps * h[1], z) - phi(x, y - eps * h[1], z)) /
-               (2.0_rt * eps);
-#if AMREX_SPACEDIM == 3
-        m[2] = -(phi(x, y, z + eps * h[2]) - phi(x, y, z - eps * h[2])) /
-               (2.0_rt * eps);
-#endif
-        // phi > 0  <=>  m.xi < pc + (m0 + m1 + m2) / 2, xi in the unit
-        // sub-cell, with m = -h grad phi
-        const amrex::Real norm =
-          std::abs(m[0]) + std::abs(m[1]) + std::abs(m[2]);
-        if (norm <= std::abs(pc) * 1.0e-12_rt || norm == 0.0_rt) {
-          sum += (pc > 0.0_rt) ? 1.0_rt : 0.0_rt;
-          continue;
-        }
-        const amrex::Real alpha = pc + 0.5_rt * (m[0] + m[1] + m[2]);
-        sum += amrex::Clamp(
-          cut_volume(
-            m[0] / norm, m[1] / norm, m[2] / norm, alpha / norm, 0.0_rt,
-            1.0_rt),
-          0.0_rt, 1.0_rt);
-      }
-    }
-  }
-  return sum / static_cast<amrex::Real>(AMREX_D_TERM(nsub, *nsub, *nsub));
 }
 
 } // namespace PLIC

@@ -59,7 +59,8 @@ face_sigma_gradient (Array4<Real const> const& sigma, IntVect const& iv, int dir
         const IntVect e = IntVect::TheDimensionVector(d);
         Real sum = 0.0_rt;
         int n = 0;
-        for (auto const& c : {ivm, iv}) {
+        const IntVect cells[2] = {ivm, iv};
+        for (auto const& c : cells) {
             const Real sp = sigma(c + e);
             const Real sm = sigma(c - e);
             const int np = static_cast<int>(sp != 0.0_rt);
@@ -76,38 +77,38 @@ face_sigma_gradient (Array4<Real const> const& sigma, IntVect const& iv, int dir
     return gs_dir - gs_g * g[dir] / g2;
 }
 
-// The kind of the curvature that ComputeCurvature finds in a cell by itself
+// The kind of the curvature that ComputeCurvature finds in a cell by itself, 0 away from the interface
 constexpr Real from_heights = 1.0_rt;
-constexpr Real from_thin = 2.0_rt; // a structure one cell thick
+constexpr Real from_thin = 2.0_rt;   // a structure one cell thick
+constexpr Real unresolved = -1.0_rt; // none
 
-// The mean of the curvatures K (component 0, of the kind in component 1, 0 for none) within r cells of
-// (i,j,k): of the height-function curvatures of the cells whose interface faces the same way as its own,
-// of normal m, and next to a pure cell of those of the thin structures too
+// The mean of the curvatures K (component 0, of the kind in component 1) of the cells within r cells of
+// (i,j,k), but not within r - 1, where the caller found none: of the height-function curvatures of the
+// cells whose interface faces the same way as its own, of normal m, and next to a pure cell of those of
+// the thin structures too
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE bool
 neighbor_curvature (int i, int j, int k, int r, Array4<Real const> const& F, Array4<Real const> const& K,
                     Real const (&m)[3], Real& kappa) noexcept
 {
     const bool pure = !is_mixed(F(i, j, k));
     const bool any_side = (m[0] == 0.0_rt && m[1] == 0.0_rt && m[2] == 0.0_rt);
+    const auto counts = [&] (int ii, int jj, int kk) {
+        const Real kind = K(ii, jj, kk, 1);
+        if (kind != from_heights || any_side) {
+            return kind == from_heights || (kind == from_thin && pure);
+        }
+        Real mn[3];
+        myc_normal(ii, jj, kk, F, mn[0], mn[1], mn[2]);
+        return m[0] * mn[0] + m[1] * mn[1] + m[2] * mn[2] > facing_tol;
+    };
     Real sum = 0.0_rt;
     int n = 0;
     const int rk = (AMREX_SPACEDIM == 3) ? r : 0;
     for (int kk = k - rk; kk <= k + rk; ++kk) {
         for (int jj = j - r; jj <= j + r; ++jj) {
             for (int ii = i - r; ii <= i + r; ++ii) {
-                if (!K.contains(ii, jj, kk) || K(ii, jj, kk, 1) == 0.0_rt) {
-                    continue;
-                }
-                if (K(ii, jj, kk, 1) == from_thin) {
-                    if (pure) {
-                        sum += K(ii, jj, kk, 0);
-                        ++n;
-                    }
-                    continue;
-                }
-                Real mn[3];
-                myc_normal(ii, jj, kk, F, mn[0], mn[1], mn[2]);
-                if (any_side || m[0] * mn[0] + m[1] * mn[1] + m[2] * mn[2] > 1.0e-4_rt) {
+                const bool inner = amrex::max(std::abs(ii - i), std::abs(jj - j), std::abs(kk - k)) < r;
+                if (!inner && K.contains(ii, jj, kk) && counts(ii, jj, kk)) {
                     sum += K(ii, jj, kk, 0);
                     ++n;
                 }
@@ -150,12 +151,12 @@ void ComputeCurvature (MultiFab& kappa, MultiFab const& F, Geometry const& geom,
     BL_PROFILE("PLIC::ComputeCurvature()");
     CheckMesh(F, geom);
     check_cubic(geom);
-    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(matches(F, F, nGrowCurvature()) && matches(kappa, F, 1),
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(F.nGrowVect().allGE(IntVect(nGrowCurvature())) && matches(kappa, F, 1),
                                      "PLIC::ComputeCurvature: kappa needs the boxes of F and 1 ghost cell, and F "
                                      "PLIC::nGrowCurvature() ghost cells");
     const Real dxinv = geom.InvCellSize(0);
     const Real kappa_max = static_cast<Real>(AMREX_SPACEDIM - 1) * dxinv;
-    const Box data = DataBox(geom, bcrec, F.nGrow());
+    const Box data = DataBox(geom, bcrec);
 
     // The curvature that a cell has by itself (component 0) and its kind (1), in the valid cells and the
     // two ghost layers that the neighbor averages read. Computed there rather than exchanged: a cell
@@ -170,9 +171,10 @@ void ComputeCurvature (MultiFab& kappa, MultiFab const& F, Geometry const& geom,
         if (interface_band(i, j, k, Fa)) {
             if (cell_height_curvature(i, j, k, Fa, data, dxinv, kap)) {
                 kind = from_heights;
-            } else if (thin_structure(i, j, k, Fa)) {
-                kap = thin_structure_curvature(i, j, k, Fa) * dxinv;
-                kind = from_thin;
+            } else {
+                const LineScan scan = scan_lines(i, j, k, Fa);
+                kap = scan.thin ? thin_structure_curvature(scan) * dxinv : 0.0_rt;
+                kind = scan.thin ? from_thin : unresolved;
             }
         }
         khf_ma[box_no](i, j, k, 0) = kap;
@@ -190,14 +192,8 @@ void ComputeCurvature (MultiFab& kappa, MultiFab const& F, Geometry const& geom,
         auto const& K = khf.const_array(mfi);
         auto const& kap_arr = kappa.array(mfi);
         ParallelFor(gbx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
-            if (!interface_band(i, j, k, Fa)) {
-                kap_arr(i, j, k) = 0.0_rt;
-                return;
-            }
-            Real kap = 0.0_rt;
-            if (K(i, j, k, 1) != 0.0_rt) {
-                kap = K(i, j, k, 0);
-            } else {
+            Real kap = K(i, j, k, 0);
+            if (K(i, j, k, 1) == unresolved) {
                 Real m[3];
                 myc_normal(i, j, k, Fa, m[0], m[1], m[2]);
                 // The fit reads planes in the 3^dim stencil: valid cells only
@@ -220,7 +216,7 @@ void ComputeSurfaceForce (FacePtrs const& force, MultiFab const& F, MultiFab con
 {
     BL_PROFILE("PLIC::ComputeSurfaceForce()");
     CheckMesh(F, geom);
-    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(matches(F, F, 1) && matches(kappa, F, 1) && matches(sigma, F, 1),
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(F.nGrowVect().allGE(IntVect(1)) && matches(kappa, F, 1) && matches(sigma, F, 1),
                                      "PLIC::ComputeSurfaceForce: F, kappa and sigma need the same boxes and 1 "
                                      "ghost cell");
     auto const& F_ma = F.const_arrays();
@@ -245,11 +241,13 @@ void ComputeSurfaceForce (FacePtrs const& force, MultiFab const& F, MultiFab con
             const Real sf = face_sigma(sigma_ma[box_no], ivm, iv);
             Real f = sf * dxinv[dir] * kf * (Fa(iv) - Fa(ivm));
             // Marangoni: grad_s(sigma) |grad F|
-            Real g[AMREX_SPACEDIM];
-            const Real g2 = face_gradient(Fa, iv, dir, dxinv, g);
-            const Real gn = std::sqrt(g2);
-            if (sf != 0.0_rt && gn > pure_tol * dxinv[dir]) {
-                f += gn * face_sigma_gradient(sigma_ma[box_no], iv, dir, dxinv, g, g2);
+            if (sf != 0.0_rt) {
+                Real g[AMREX_SPACEDIM];
+                const Real g2 = face_gradient(Fa, iv, dir, dxinv, g);
+                const Real gn = std::sqrt(g2);
+                if (gn > pure_tol * dxinv[dir]) {
+                    f += gn * face_sigma_gradient(sigma_ma[box_no], iv, dir, dxinv, g, g2);
+                }
             }
             force_ma[box_no](iv) = f;
         });
