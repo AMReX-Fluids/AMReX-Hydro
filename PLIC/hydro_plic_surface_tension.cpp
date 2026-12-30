@@ -25,33 +25,31 @@ face_sigma (Array4<Real const> const& sigma, IntVect const& a, IntVect const& b)
     return (sa == 0.0_rt || sb == 0.0_rt) ? 0.0_rt : 0.5_rt * (sa + sb);
 }
 
-// Gradient of F on the face of cell iv normal to dir, and its square norm
+// The Marangoni force on the face of cell iv normal to dir, for a face with a surface tension: the
+// component along dir of grad_s(sigma) |grad F|, with grad_s the gradient along the interface. The
+// differences of sigma along the face are one-sided next to a cell that has none.
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE Real
-face_gradient (Array4<Real const> const& F, IntVect const& iv, int dir,
-               GpuArray<Real, AMREX_SPACEDIM> const& dxinv, Real (&g)[AMREX_SPACEDIM]) noexcept
+marangoni_force (Array4<Real const> const& F, Array4<Real const> const& sigma, IntVect const& iv, int dir,
+                 GpuArray<Real, AMREX_SPACEDIM> const& dxinv) noexcept
 {
     const IntVect ivm = iv - IntVect::TheDimensionVector(dir);
+    const Real F_n = dxinv[dir] * (F(iv) - F(ivm));
+    // The derivative of F along direction d of the face
+    const auto F_t = [&] (int d) {
+        const IntVect e = IntVect::TheDimensionVector(d);
+        return dxinv[d] * (0.25_rt * (F(iv + e) - F(iv - e) + F(ivm + e) - F(ivm - e)));
+    };
     Real g2 = 0.0_rt;
     for (int d = 0; d < AMREX_SPACEDIM; ++d) {
-        const IntVect e = IntVect::TheDimensionVector(d);
-        g[d] = dxinv[d] * ((d == dir) ? F(iv) - F(ivm)
-                                      : 0.25_rt * (F(iv + e) - F(iv - e) + F(ivm + e) - F(ivm - e)));
-        g2 += g[d] * g[d];
+        const Real g = (d == dir) ? F_n : F_t(d);
+        g2 += g * g;
     }
-    return g2;
-}
-
-// The gradient of sigma along the interface, on the face of cell iv normal to dir, of the gradient g of F
-// and its square norm g2: its component along dir. For a face with a surface tension, from the cells
-// that have one: the differences along the face are one-sided next to a cell that has none
-AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE Real
-face_sigma_gradient (Array4<Real const> const& sigma, IntVect const& iv, int dir,
-                     GpuArray<Real, AMREX_SPACEDIM> const& dxinv, Real const (&g)[AMREX_SPACEDIM],
-                     Real g2) noexcept
-{
-    const IntVect ivm = iv - IntVect::TheDimensionVector(dir);
-    const Real gs_dir = dxinv[dir] * (sigma(iv) - sigma(ivm));
-    Real gs_g = gs_dir * g[dir];
+    const Real gn = std::sqrt(g2);
+    if (gn <= pure_tol * dxinv[dir]) {
+        return 0.0_rt;
+    }
+    const Real s_n = dxinv[dir] * (sigma(iv) - sigma(ivm));
+    Real gs_g = s_n * F_n;
     for (int d = 0; d < AMREX_SPACEDIM; ++d) {
         if (d == dir) {
             continue;
@@ -71,10 +69,10 @@ face_sigma_gradient (Array4<Real const> const& sigma, IntVect const& iv, int dir
             }
         }
         if (n > 0) {
-            gs_g += g[d] * dxinv[d] * sum / static_cast<Real>(n);
+            gs_g += F_t(d) * dxinv[d] * sum / static_cast<Real>(n);
         }
     }
-    return gs_dir - gs_g * g[dir] / g2;
+    return gn * (s_n - gs_g * F_n / g2);
 }
 
 // The kind of the curvature that ComputeCurvature finds in a cell by itself, 0 away from the interface
@@ -240,14 +238,8 @@ void ComputeSurfaceForce (FacePtrs const& force, MultiFab const& F, MultiFab con
             const Real kf = (mm == mp) ? 0.5_rt * (K(ivm) + K(iv)) : (mm ? K(ivm) : K(iv));
             const Real sf = face_sigma(sigma_ma[box_no], ivm, iv);
             Real f = sf * dxinv[dir] * kf * (Fa(iv) - Fa(ivm));
-            // Marangoni: grad_s(sigma) |grad F|
             if (sf != 0.0_rt) {
-                Real g[AMREX_SPACEDIM];
-                const Real g2 = face_gradient(Fa, iv, dir, dxinv, g);
-                const Real gn = std::sqrt(g2);
-                if (gn > pure_tol * dxinv[dir]) {
-                    f += gn * face_sigma_gradient(sigma_ma[box_no], iv, dir, dxinv, g, g2);
-                }
+                f += marangoni_force(Fa, sigma_ma[box_no], iv, dir, dxinv);
             }
             force_ma[box_no](iv) = f;
         });
