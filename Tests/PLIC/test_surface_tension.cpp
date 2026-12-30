@@ -23,8 +23,8 @@ using Point = GpuArray<Real, 3>;
 // Off the symmetry points of the grid
 constexpr Point drop_center{0.51_rt, 0.493_rt, 0.487_rt};
 
-//! The drop of center c and radius r, or the ring between it and the radius rin
-void fill_drop (MultiFab& F, Geometry const& geom, Point const& c, Real r = radius, Real rin = -1.0_rt)
+//! The drop of center c and radius r, or the ring between it and the radius r_inner
+void fill_drop (MultiFab& F, Geometry const& geom, Point const& c, Real r = radius, Real r_inner = -1.0_rt)
 {
     const auto gd = geom.data();
     auto const& F_ma = F.arrays();
@@ -34,7 +34,7 @@ void fill_drop (MultiFab& F, Geometry const& geom, Point const& c, Real r = radi
                 amrex::ignore_unused(z);
                 const Real d = std::sqrt(AMREX_D_TERM((x - c[0]) * (x - c[0]), + (y - c[1]) * (y - c[1]),
                                                       + (z - c[2]) * (z - c[2])));
-                return amrex::min(r - d, d - rin);
+                return amrex::min(r - d, d - r_inner);
             }, 4);
     });
     Gpu::streamSynchronize();
@@ -239,8 +239,8 @@ void check_symmetry ()
     for (const Real thickness : {0.0_rt, 0.7_rt, 1.5_rt}) {
         for (const Real rcells : {1.3_rt, 2.6_rt, 6.2_rt, 11.4_rt}) {
             const Real r = rcells / static_cast<Real>(n);
-            const Real rin = (thickness > 0.0_rt) ? r - thickness / static_cast<Real>(n) : -1.0_rt;
-            fill_drop(l.F, l.geom, {0.5_rt, 0.5_rt, 0.5_rt}, r, rin);
+            const Real r_inner = (thickness > 0.0_rt) ? r - thickness / static_cast<Real>(n) : -1.0_rt;
+            fill_drop(l.F, l.geom, {0.5_rt, 0.5_rt, 0.5_rt}, r, r_inner);
             PLIC::ComputeCurvature(l.kappa, l.F, l.geom, uniform_bc(BCType::int_dir));
             for (Symmetry const& sym : symmetries) {
                 const Real err = max_over(l.kappa, valid_only,
