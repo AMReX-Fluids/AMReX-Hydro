@@ -6,6 +6,7 @@ CEXE_sources += test_density.cpp
 CEXE_sources += test_fluxes.cpp
 CEXE_sources += test_advect.cpp
 CEXE_sources += test_momentum.cpp
+CEXE_sources += test_surface_tension.cpp
 CEXE_headers += test_util.H
 CEXE_headers += test_problems.H
 CEXE_headers += PLICTestUtils.H

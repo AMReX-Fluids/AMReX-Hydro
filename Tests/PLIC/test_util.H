@@ -27,6 +27,7 @@ void check_walls ();
 void check_face_density ();
 void check_fluxes ();
 void check_momentum ();
+void check_surface_tension ();
 void check_advect ();
 
 //! Print the outcome of a check, and count it if it fails
