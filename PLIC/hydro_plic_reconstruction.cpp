@@ -698,5 +698,16 @@ void FillWallGhosts (amrex::MultiFab& F, amrex::Geometry const& geom, amrex::BCR
     });
 }
 
+amrex::Box DataBox (amrex::Geometry const& geom, amrex::BCRec const& bcrec, int ngrow)
+{
+    const Walls walls = wall_faces(bcrec, geom);
+    amrex::Box b = geom.Domain();
+    for (int dir = 0; dir < AMREX_SPACEDIM; ++dir) {
+        b.growLo(dir, (walls.lo[dir] != 0) ? 0 : ngrow);
+        b.growHi(dir, (walls.hi[dir] != 0) ? 0 : ngrow);
+    }
+    return b;
+}
+
 } // namespace PLIC
 /** @}*/

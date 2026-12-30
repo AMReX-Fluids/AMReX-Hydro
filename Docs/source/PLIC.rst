@@ -561,13 +561,21 @@ Curvature (API ref. `PLIC::ComputeCurvature <https://amrex-fluids.github.io/amre
 drop, in the cells around the interface. Each cell takes the first of these that is defined:
 
 #. the curvature of the height function, second-order, trying the directions from the one closest to
-   the interface normal;
-#. the average of the height-function curvatures of its neighbors, over :math:`3^d` cells, then
-   :math:`5^d`;
+   the interface normal, with the mean over directions equally close;
+#. on a structure one cell thick, a fixed curvature: zero for a film, whose two sides cancel, and that
+   of a radius of one cell for a filament or a drop;
+#. the average of the height-function curvatures of its neighbors whose interface faces the same way,
+   over :math:`3^d` cells, then :math:`5^d`;
 #. that of a least-squares parabola, or paraboloid in 3D, through the interface points of the
    :math:`3^d` cells around it :cite:`Popinet2009`: the heights where there are enough of them, and
    points of the reconstructed planes otherwise;
-#. the divergence of the interface normal, for structures too thin for the others.
+#. the divergence of the interface normal, for structures too small for the others.
+
+The curvature is limited to :math:`(d - 1) / \Delta x`, that of a drop of a radius of one cell. The
+ghost cells that ``PLIC::FillWallGhosts`` fills hold planes, which have no curvature: next to such a
+wall or outflow, a cell takes the curvature of its neighbors inside the domain, first-order. The angle
+at which the interface meets the wall is not imposed. The ghost cells that ``FillWallGhosts`` keeps, such as
+those of a symmetry plane, are used as they are.
 
 The height functions of a circle are defined in most cells from about 5 cells per radius; those of a
 sphere are not in a third of the cells at 8, near the diagonals of the grid. The volume fraction needs
@@ -827,7 +835,7 @@ Limitations
 - **Contact lines.** At a wall the contact line is free: there is no prescribed static or dynamic
   contact angle.
 - **Surface tension.** Cubic cells only. The surface force does not conserve momentum to round-off, and
-  the curvature of a drop is in error by about 3% at 4 cells per radius and 20 to 30% at 2
+  the curvature of a drop is in error by about 3% at 4 cells per radius and 15 to 30% at 2
   (:ref:`plic-surface-tension`).
 - **Momentum through HydroUtils.** ``advection_type = "PLIC"`` advects :math:`F` only; a solver
   calls the mass and momentum functions directly.

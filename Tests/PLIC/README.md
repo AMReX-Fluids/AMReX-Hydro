@@ -21,7 +21,7 @@ mpirun -np 4 ./main2d.gnu.MPI.ex inputs.2d.vortex
 | `inputs.2d.expand`      | Circle beside a band of expanding gas, 3 levels, through `HydroUtils` |
 | `inputs.2d.dilate`      | Circle in a band where both phases expand, through `HydroUtils`  |
 | `inputs.momentum`       | Mass and momentum fluxes, density ratio 1000                    |
-| `inputs.surface`        | Curvature and surface force                                     |
+| `inputs.surface`        | Curvature (drops, walls, films, box layouts) and surface force  |
 
 The advection cases return to their initial shape at `t = prob.period`, so the shape error is the L1
 difference from the initial volume fraction. `plic.reconstruction` selects the reconstruction

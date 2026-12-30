@@ -41,21 +41,91 @@ face_gradient (Array4<Real const> const& F, IntVect const& iv, int dir,
     return g2;
 }
 
-// The same for sigma, without the differences with the cells that have none
-AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE void
+// The gradient of sigma along the interface, on the face of cell iv normal to dir, of the gradient g of F
+// and its square norm g2: its component along dir. For a face with a surface tension, from the cells
+// that have one: the differences along the face are one-sided next to a cell that has none
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE Real
 face_sigma_gradient (Array4<Real const> const& sigma, IntVect const& iv, int dir,
-                     GpuArray<Real, AMREX_SPACEDIM> const& dxinv, Real (&g)[AMREX_SPACEDIM]) noexcept
+                     GpuArray<Real, AMREX_SPACEDIM> const& dxinv, Real const (&g)[AMREX_SPACEDIM],
+                     Real g2) noexcept
 {
-    const auto diff = [&] (IntVect const& a, IntVect const& b) {
-        const Real sa = sigma(a);
-        const Real sb = sigma(b);
-        return (sa == 0.0_rt || sb == 0.0_rt) ? 0.0_rt : sa - sb;
-    };
     const IntVect ivm = iv - IntVect::TheDimensionVector(dir);
+    const Real gs_dir = dxinv[dir] * (sigma(iv) - sigma(ivm));
+    Real gs_g = gs_dir * g[dir];
     for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+        if (d == dir) {
+            continue;
+        }
         const IntVect e = IntVect::TheDimensionVector(d);
-        g[d] = dxinv[d] * ((d == dir) ? diff(iv, ivm) : 0.25_rt * (diff(iv + e, iv - e) + diff(ivm + e, ivm - e)));
+        Real sum = 0.0_rt;
+        int n = 0;
+        for (auto const& c : {ivm, iv}) {
+            const Real sp = sigma(c + e);
+            const Real sm = sigma(c - e);
+            const int np = static_cast<int>(sp != 0.0_rt);
+            const int nm = static_cast<int>(sm != 0.0_rt);
+            if (np + nm > 0) {
+                sum += ((np ? sp : sigma(c)) - (nm ? sm : sigma(c))) / static_cast<Real>(np + nm);
+                ++n;
+            }
+        }
+        if (n > 0) {
+            gs_g += g[d] * dxinv[d] * sum / static_cast<Real>(n);
+        }
     }
+    return gs_dir - gs_g * g[dir] / g2;
+}
+
+// The kind of the curvature that ComputeCurvature finds in a cell by itself
+constexpr Real from_heights = 1.0_rt;
+constexpr Real from_thin = 2.0_rt; // a structure one cell thick
+
+// The mean of the curvatures K (component 0, of the kind in component 1, 0 for none) within r cells of
+// (i,j,k): of the height-function curvatures of the cells whose interface faces the same way as its own,
+// of normal m, and next to a pure cell of those of the thin structures too
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE bool
+neighbor_curvature (int i, int j, int k, int r, Array4<Real const> const& F, Array4<Real const> const& K,
+                    Real const (&m)[3], Real& kappa) noexcept
+{
+    const bool pure = !is_mixed(F(i, j, k));
+    const bool any_side = (m[0] == 0.0_rt && m[1] == 0.0_rt && m[2] == 0.0_rt);
+    Real sum = 0.0_rt;
+    int n = 0;
+    const int rk = (AMREX_SPACEDIM == 3) ? r : 0;
+    for (int kk = k - rk; kk <= k + rk; ++kk) {
+        for (int jj = j - r; jj <= j + r; ++jj) {
+            for (int ii = i - r; ii <= i + r; ++ii) {
+                if (!K.contains(ii, jj, kk) || K(ii, jj, kk, 1) == 0.0_rt) {
+                    continue;
+                }
+                if (K(ii, jj, kk, 1) == from_thin) {
+                    if (pure) {
+                        sum += K(ii, jj, kk, 0);
+                        ++n;
+                    }
+                    continue;
+                }
+                Real mn[3];
+                myc_normal(ii, jj, kk, F, mn[0], mn[1], mn[2]);
+                if (any_side || m[0] * mn[0] + m[1] * mn[1] + m[2] * mn[2] > 1.0e-4_rt) {
+                    sum += K(ii, jj, kk, 0);
+                    ++n;
+                }
+            }
+        }
+    }
+    if (n == 0) {
+        return false;
+    }
+    kappa = sum / static_cast<Real>(n);
+    return true;
+}
+
+// Whether mf has the boxes of F and ngrow ghost cells in every direction (nGrow() is that of the first)
+bool matches (MultiFab const& mf, MultiFab const& F, int ngrow)
+{
+    return mf.boxArray() == F.boxArray() && mf.DistributionMap() == F.DistributionMap() &&
+           mf.nGrowVect().allGE(IntVect(ngrow));
 }
 
 void check_cubic (Geometry const& geom)
@@ -75,29 +145,40 @@ int nGrowCurvature ()
     return HeightFunctionMYC::stencil + 1;
 }
 
-void ComputeCurvature (MultiFab& kappa, MultiFab const& F, Geometry const& geom)
+void ComputeCurvature (MultiFab& kappa, MultiFab const& F, Geometry const& geom, BCRec const& bcrec)
 {
     BL_PROFILE("PLIC::ComputeCurvature()");
     CheckMesh(F, geom);
     check_cubic(geom);
-    AMREX_ALWAYS_ASSERT(F.nGrow() >= nGrowCurvature() && kappa.nGrow() >= 1);
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(matches(F, F, nGrowCurvature()) && matches(kappa, F, 1),
+                                     "PLIC::ComputeCurvature: kappa needs the boxes of F and 1 ghost cell, and F "
+                                     "PLIC::nGrowCurvature() ghost cells");
     const Real dxinv = geom.InvCellSize(0);
+    const Real kappa_max = static_cast<Real>(AMREX_SPACEDIM - 1) * dxinv;
+    const Box data = DataBox(geom, bcrec, F.nGrow());
 
-    // Height-function curvature (component 0) and whether it is defined (1), in the valid and first
-    // ghost cells, exchanged out to two ghost cells for the neighbor averages
+    // The curvature that a cell has by itself (component 0) and its kind (1), in the valid cells and the
+    // two ghost layers that the neighbor averages read. Computed there rather than exchanged: a cell
+    // beyond the domain has no box to take it from.
     MultiFab khf(kappa.boxArray(), kappa.DistributionMap(), 2, 2);
-    khf.setVal(0.0_rt);
     auto const& F_ma = F.const_arrays();
     auto const& khf_ma = khf.arrays();
-    ParallelFor(khf, IntVect(1), [=] AMREX_GPU_DEVICE (int box_no, int i, int j, int k) noexcept {
+    ParallelFor(khf, IntVect(2), [=] AMREX_GPU_DEVICE (int box_no, int i, int j, int k) noexcept {
         auto const& Fa = F_ma[box_no];
         Real kap = 0.0_rt;
-        const bool valid = interface_band(i, j, k, Fa) && cell_height_curvature(i, j, k, Fa, dxinv, kap);
-        khf_ma[box_no](i, j, k, 0) = valid ? kap : 0.0_rt;
-        khf_ma[box_no](i, j, k, 1) = valid ? 1.0_rt : 0.0_rt;
+        Real kind = 0.0_rt;
+        if (interface_band(i, j, k, Fa)) {
+            if (cell_height_curvature(i, j, k, Fa, data, dxinv, kap)) {
+                kind = from_heights;
+            } else if (thin_structure(i, j, k, Fa)) {
+                kap = thin_structure_curvature(i, j, k, Fa) * dxinv;
+                kind = from_thin;
+            }
+        }
+        khf_ma[box_no](i, j, k, 0) = kap;
+        khf_ma[box_no](i, j, k, 1) = kind;
     });
     Gpu::streamSynchronize();
-    khf.FillBoundary(geom.periodicity());
 
 #ifdef AMREX_USE_OMP
 #pragma omp parallel if (Gpu::notInLaunchRegion())
@@ -113,45 +194,21 @@ void ComputeCurvature (MultiFab& kappa, MultiFab const& F, Geometry const& geom)
                 kap_arr(i, j, k) = 0.0_rt;
                 return;
             }
-            if (K(i, j, k, 1) > 0.5_rt) {
-                kap_arr(i, j, k) = K(i, j, k, 0);
-                return;
-            }
-            // Average of the height-function curvatures within r cells
-            const auto neighbor_average = [&] (int r, Real& avg) {
-                Real sum = 0.0_rt;
-                int n = 0;
-#if AMREX_SPACEDIM == 3
-                for (int kk = -r; kk <= r; ++kk) {
-#else
-                {
-                    constexpr int kk = 0;
-#endif
-                    for (int jj = -r; jj <= r; ++jj) {
-                        for (int ii = -r; ii <= r; ++ii) {
-                            if (K.contains(i + ii, j + jj, k + kk) &&
-                                K(i + ii, j + jj, k + kk, 1) > 0.5_rt)
-                            {
-                                sum += K(i + ii, j + jj, k + kk, 0);
-                                ++n;
-                            }
-                        }
-                    }
-                }
-                if (n == 0) {
-                    return false;
-                }
-                avg = sum / static_cast<Real>(n);
-                return true;
-            };
             Real kap = 0.0_rt;
-            // The fit reads planes in the 3^dim stencil: valid cells only
-            if (!neighbor_average(1, kap) && !neighbor_average(2, kap) &&
-                (!vbx.contains(i, j, k) || !parabolic_curvature(i, j, k, Fa, dxinv, kap)))
-            {
-                kap = normal_divergence_curvature(i, j, k, Fa, dxinv);
+            if (K(i, j, k, 1) != 0.0_rt) {
+                kap = K(i, j, k, 0);
+            } else {
+                Real m[3];
+                myc_normal(i, j, k, Fa, m[0], m[1], m[2]);
+                // The fit reads planes in the 3^dim stencil: valid cells only
+                if (!neighbor_curvature(i, j, k, 1, Fa, K, m, kap) &&
+                    !neighbor_curvature(i, j, k, 2, Fa, K, m, kap) &&
+                    (!vbx.contains(i, j, k) || !parabolic_curvature(i, j, k, Fa, data, dxinv, kap)))
+                {
+                    kap = normal_divergence_curvature(i, j, k, Fa, dxinv);
+                }
             }
-            kap_arr(i, j, k) = kap;
+            kap_arr(i, j, k) = Clamp(kap, -kappa_max, kappa_max);
         });
     }
     Gpu::streamSynchronize();
@@ -163,13 +220,18 @@ void ComputeSurfaceForce (FacePtrs const& force, MultiFab const& F, MultiFab con
 {
     BL_PROFILE("PLIC::ComputeSurfaceForce()");
     CheckMesh(F, geom);
-    AMREX_ALWAYS_ASSERT(F.nGrow() >= 1 && kappa.nGrow() >= 1 && sigma.nGrow() >= 1);
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(matches(F, F, 1) && matches(kappa, F, 1) && matches(sigma, F, 1),
+                                     "PLIC::ComputeSurfaceForce: F, kappa and sigma need the same boxes and 1 "
+                                     "ghost cell");
     auto const& F_ma = F.const_arrays();
     auto const& kappa_ma = kappa.const_arrays();
     auto const& sigma_ma = sigma.const_arrays();
     const auto dxinv = geom.InvCellSizeArray();
     for (int dir = 0; dir < AMREX_SPACEDIM; ++dir) {
         const IntVect ed = IntVect::TheDimensionVector(dir);
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(force[dir]->boxArray() == convert(F.boxArray(), ed) &&
+                                             force[dir]->DistributionMap() == F.DistributionMap(),
+                                         "PLIC::ComputeSurfaceForce: the force must be on the faces of the boxes of F");
         auto const& force_ma = force[dir]->arrays();
         ParallelFor(*force[dir], [=] AMREX_GPU_DEVICE (int box_no, int i, int j, int k) noexcept {
             amrex::ignore_unused(k);
@@ -187,10 +249,7 @@ void ComputeSurfaceForce (FacePtrs const& force, MultiFab const& F, MultiFab con
             const Real g2 = face_gradient(Fa, iv, dir, dxinv, g);
             const Real gn = std::sqrt(g2);
             if (sf != 0.0_rt && gn > pure_tol * dxinv[dir]) {
-                Real gs[AMREX_SPACEDIM];
-                face_sigma_gradient(sigma_ma[box_no], iv, dir, dxinv, gs);
-                const Real gs_g = AMREX_D_TERM(gs[0] * g[0], + gs[1] * g[1], + gs[2] * g[2]);
-                f += gn * (gs[dir] - gs_g * g[dir] / g2);
+                f += gn * face_sigma_gradient(sigma_ma[box_no], iv, dir, dxinv, g, g2);
             }
             force_ma[box_no](iv) = f;
         });
