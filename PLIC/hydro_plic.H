@@ -449,6 +449,12 @@ void FillWallGhosts (amrex::MultiFab& F, amrex::Geometry const& geom, amrex::BCR
                      std::string const& reconstruction);
 
 /**
+ * \brief The cells whose volume fraction is data rather than an extension of the interface by
+ *        FillWallGhosts: the domain, without bounds across the faces whose ghost cells it keeps.
+ */
+[[nodiscard]] amrex::Box DataBox (amrex::Geometry const& geom, amrex::BCRec const& bcrec);
+
+/**
  * \brief The density of one phase: a value, or a cell-centered field. SharpFaceDensity takes it as is;
  *        the per-box mass and momentum fluxes take its const_array.
  *

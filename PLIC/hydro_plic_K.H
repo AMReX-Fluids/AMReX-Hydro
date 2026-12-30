@@ -205,23 +205,21 @@ AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE amrex::Real cut_volume(const amrex::Rea
 }
 
 /**
- * \brief Liquid volume fraction of cell (i,j,k) for an implicit surface
- *        phi(x) > 0 inside the liquid, by midpoint sampling on nsub^dim
- *        sub-cells.  Intended for problem initialization.
+ * \brief The mean of f(x, y, z) at the centers of the nsub^dim sub-cells of cell (i,j,k).
  */
-template <typename Phi>
+template <typename Fn>
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE amrex::Real
-cell_fraction(const int i,
-              const int j,
-              const int k,
-              amrex::GeometryData const& geomdata,
-              Phi const& phi,
-              const int nsub = 8) {
+subcell_mean(const int i,
+             const int j,
+             const int k,
+             amrex::GeometryData const& geomdata,
+             const int nsub,
+             Fn const& f) {
     const amrex::Real* prob_lo = geomdata.ProbLo();
     const amrex::Real* dx = geomdata.CellSize();
     AMREX_ASSERT(nsub > 0);
     const amrex::Real h = 1.0_rt / static_cast<amrex::Real>(nsub);
-    int inside = 0;
+    amrex::Real sum = 0.0_rt;
 #if AMREX_SPACEDIM == 3
     for (int kk = 0; kk < nsub; ++kk) {
         const amrex::Real z =
@@ -240,14 +238,77 @@ cell_fraction(const int i,
                 const amrex::Real x = prob_lo[0] + (static_cast<amrex::Real>(i) +
                                                     (static_cast<amrex::Real>(ii) + 0.5_rt) * h) *
                                                        dx[0];
-                if (phi(x, y, z) > 0.0_rt) {
-                    ++inside;
-                }
+                sum += f(x, y, z);
             }
         }
     }
-    return static_cast<amrex::Real>(inside) /
-           static_cast<amrex::Real>(AMREX_D_TERM(nsub, *nsub, *nsub));
+    return sum / static_cast<amrex::Real>(AMREX_D_TERM(nsub, *nsub, *nsub));
+}
+
+//! Liquid volume fraction of the unit cell under the plane m.x = alpha of any scale norm = sum|m| > 0
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE amrex::Real
+unit_cell_fraction(const amrex::Real (&m)[3], const amrex::Real alpha, const amrex::Real norm) {
+    return amrex::Clamp(
+        cut_volume(m[0] / norm, m[1] / norm, m[2] / norm, alpha / norm, 0.0_rt, 1.0_rt), 0.0_rt,
+        1.0_rt);
+}
+
+/**
+ * \brief Liquid volume fraction of cell (i,j,k) for an implicit surface
+ *        phi(x) > 0 inside the liquid, by midpoint sampling on nsub^dim
+ *        sub-cells.  Intended for problem initialization.
+ */
+template <typename Phi>
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE amrex::Real
+cell_fraction(const int i,
+              const int j,
+              const int k,
+              amrex::GeometryData const& geomdata,
+              Phi const& phi,
+              const int nsub = 8) {
+    return subcell_mean(i, j, k, geomdata, nsub, [&] (amrex::Real x, amrex::Real y, amrex::Real z) {
+        return (phi(x, y, z) > 0.0_rt) ? 1.0_rt : 0.0_rt;
+    });
+}
+
+/**
+ * \brief Liquid volume fraction of cell (i,j,k) for a smooth implicit surface phi(x) > 0 inside the
+ *        liquid: phi is linearized on each of the nsub^dim sub-cells (central-difference gradient),
+ *        and the fraction of the sub-cell below the plane is exact (cut_volume). The error is
+ *        O(kappa h) relative per cut sub-cell and varies smoothly along the interface, whereas the
+ *        sampling noise of cell_fraction, O(1/nsub^2) per cell, is amplified by 1/dx in the
+ *        height-function curvature. Intended for the initialization of curved interfaces with
+ *        surface tension.
+ */
+template <typename Phi>
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE amrex::Real
+smooth_cell_fraction(const int i,
+                     const int j,
+                     const int k,
+                     amrex::GeometryData const& geomdata,
+                     Phi const& phi,
+                     const int nsub = 8) {
+    const amrex::Real* dx = geomdata.CellSize();
+    const amrex::Real s = 1.0_rt / static_cast<amrex::Real>(nsub);
+    const amrex::Real h[3] = {AMREX_D_DECL(s * dx[0], s * dx[1], s * dx[2])};
+    return subcell_mean(i, j, k, geomdata, nsub, [&] (amrex::Real x, amrex::Real y, amrex::Real z) {
+        const amrex::Real pc = phi(x, y, z);
+        // Gradient by central differences over a fraction of the sub-cell, well above the round-off
+        // of the coordinates
+        constexpr amrex::Real eps = (sizeof(amrex::Real) == 4) ? 0.5_rt : 1.0e-3_rt;
+        amrex::Real m[3] = {0.0_rt, 0.0_rt, 0.0_rt};
+        m[0] = -(phi(x + eps * h[0], y, z) - phi(x - eps * h[0], y, z)) / (2.0_rt * eps);
+        m[1] = -(phi(x, y + eps * h[1], z) - phi(x, y - eps * h[1], z)) / (2.0_rt * eps);
+#if AMREX_SPACEDIM == 3
+        m[2] = -(phi(x, y, z + eps * h[2]) - phi(x, y, z - eps * h[2])) / (2.0_rt * eps);
+#endif
+        // phi > 0  <=>  m.xi < pc + (m0 + m1 + m2) / 2, xi in the unit sub-cell, with m = -h grad phi
+        const amrex::Real norm = std::abs(m[0]) + std::abs(m[1]) + std::abs(m[2]);
+        if (norm <= std::abs(pc) * 1.0e-12_rt || norm == 0.0_rt) {
+            return (pc > 0.0_rt) ? 1.0_rt : 0.0_rt;
+        }
+        return unit_cell_fraction(m, pc + 0.5_rt * (m[0] + m[1] + m[2]), norm);
+    });
 }
 
 /**
@@ -308,9 +369,7 @@ plane_fraction(const int i,
     if (norm <= std::numeric_limits<amrex::Real>::min()) {
         return (alpha >= 0.0_rt) ? 1.0_rt : 0.0_rt;
     }
-    return amrex::Clamp(
-        cut_volume(m[0] / norm, m[1] / norm, m[2] / norm, alpha / norm, 0.0_rt, 1.0_rt), 0.0_rt,
-        1.0_rt);
+    return unit_cell_fraction(m, alpha, norm);
 }
 
 /**

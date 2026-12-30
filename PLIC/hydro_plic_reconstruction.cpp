@@ -42,6 +42,24 @@ amrex::Box beyond_wall (amrex::Box b, amrex::Box const& domain, int dir, int sgn
     return b;
 }
 
+//! Further than any box reaches: a box grown by it has no bound on that side
+constexpr int unbounded = 1000000;
+
+//! The cells beyond no wall: the domain, without bounds on the other sides
+amrex::Box beyond_no_wall (amrex::Box const& domain, Walls const& walls)
+{
+    amrex::Box b = domain;
+    for (int dir = 0; dir < AMREX_SPACEDIM; ++dir) {
+        if (walls.lo[dir] == 0) {
+            b.growLo(dir, unbounded);
+        }
+        if (walls.hi[dir] == 0) {
+            b.growHi(dir, unbounded);
+        }
+    }
+    return b;
+}
+
 } // namespace
 
 namespace detail {
@@ -308,23 +326,12 @@ void FillWallGhostsImpl (amrex::MultiFab& a_F, amrex::Geometry const& geom, Wall
     work.ParallelCopy(a_F, 0, 0, 1, 0, nread, periodicity);
     work.FillBoundary(periodicity);
 
-    // Further than any box reaches: a box grown by it has no bound on that side
-    constexpr int unbounded = 1000000;
-
     // The domain without bounds in periodic directions, and with its ghost layers
     const amrex::Box periodic_domain = geom.growPeriodicDomain(unbounded);
     const amrex::Box extent = amrex::grow(periodic_domain, nGhost);
 
     // The cells beyond no wall, and the parts of a box beyond some wall
-    amrex::Box nowall = domain;
-    for (int dir = 0; dir < AMREX_SPACEDIM; ++dir) {
-        if (!is_wall(dir, -1)) {
-            nowall.growLo(dir, unbounded);
-        }
-        if (!is_wall(dir, 1)) {
-            nowall.growHi(dir, unbounded);
-        }
-    }
+    const amrex::Box nowall = beyond_no_wall(domain, walls);
     const auto beyond_walls = [&] (amrex::Box const& b) { return amrex::boxDiff(b, nowall); };
 
     // On the valid cells of the copy beyond the walls, which hold every wall ghost cell: the sum of
@@ -696,6 +703,11 @@ void FillWallGhosts (amrex::MultiFab& F, amrex::Geometry const& geom, amrex::BCR
     dispatch_normal(reconstruction, [&] (auto normal) {
         FillWallGhostsImpl<decltype(normal)>(F, geom, walls);
     });
+}
+
+amrex::Box DataBox (amrex::Geometry const& geom, amrex::BCRec const& bcrec)
+{
+    return beyond_no_wall(geom.Domain(), wall_faces(bcrec, geom));
 }
 
 } // namespace PLIC

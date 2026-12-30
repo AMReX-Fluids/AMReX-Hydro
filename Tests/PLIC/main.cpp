@@ -5,6 +5,7 @@
 //                         wall ghost cells (test_walls.cpp) and the face density (test_density.cpp)
 //   test.kind = momentum  the mass and momentum fluxes, with a density ratio of 1000
 //                         (test_momentum.cpp)
+//   test.kind = surface   the curvature and the surface force (test_surface_tension.cpp)
 //   test.kind = advect    a prescribed velocity on an AMR hierarchy (see inputs.*), advanced with
 //                         PLIC::ComputeEdgeStateAndFluxes in the solver's own MFIter loop, or with
 //                         HydroUtils::ComputeFluxesOnBoxFromState and advection_type "PLIC" if
@@ -30,10 +31,12 @@ int main (int argc, char* argv[])
             plic_test::check_fluxes();
         } else if (kind == "momentum") {
             plic_test::check_momentum();
+        } else if (kind == "surface") {
+            plic_test::check_surface_tension();
         } else if (kind == "advect") {
             plic_test::check_advect();
         } else {
-            amrex::Abort("test.kind must be kernels, momentum or advect");
+            amrex::Abort("test.kind must be kernels, momentum, surface or advect");
         }
         amrex::Print() << ((plic_test::failures() == 0) ? "PASSED" : "FAILED") << "\n";
     }

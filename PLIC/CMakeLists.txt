@@ -10,10 +10,13 @@ target_sources(
    hydro_plic.H
    hydro_plic.cpp
    hydro_plic_K.H
+   hydro_plic_curvature_K.H
    hydro_plic_normals_K.H
    hydro_plic_owkes_desjardins.cpp
    hydro_plic_owkes_desjardins_K.H
    hydro_plic_reconstruction.cpp
+   hydro_plic_surface_tension.H
+   hydro_plic_surface_tension.cpp
    )
 
 # HydroUtils::ComputeFluxesOnBoxFromState accepts advection_type "PLIC" when PLIC is built

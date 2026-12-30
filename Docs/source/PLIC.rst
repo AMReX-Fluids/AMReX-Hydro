@@ -37,7 +37,9 @@ it
 #. optionally gives the mass and momentum fluxes of the same flux volumes, for momentum in
    conservative form at a large density ratio :cite:`Rudman1998` (:ref:`plic-momentum`), and a face
    density for the projection that balances gravity at the interface :cite:`Francois2006`
-   (:ref:`plic-projection`).
+   (:ref:`plic-projection`);
+#. optionally gives the interface curvature and the surface tension force
+   (:ref:`plic-surface-tension`).
 
 These algorithms are in the PLIC namespace. For API documentation, see
 `Doxygen: PLIC Namespace`_.
@@ -544,6 +546,85 @@ phase density that varies along gravity is then balanced exactly away from the i
 its mean density at its own middle rather than at the face.
 
 
+.. _plic-surface-tension:
+
+Surface tension
+---------------
+
+The library gives the interface curvature and the surface force on the MAC faces. As for the rest of
+the library, the solver owns the time integration. The curvature requires cubic cells.
+
+Curvature (API ref. `PLIC::ComputeCurvature <https://amrex-fluids.github.io/amrex-hydro/Doxygen/html/namespacePLIC.html>`__)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``PLIC::ComputeCurvature`` gives the sum :math:`\kappa` of the principal curvatures, positive for a
+drop, in the cells around the interface. Each cell takes the first of these that is defined:
+
+#. the curvature of the height function, second-order, trying the directions from the one closest to
+   the interface normal, with the mean over directions equally close. The rows of each column follow
+   the interface by up to one cell;
+#. on a structure one cell thick, a fixed curvature: zero for a film, whose two sides cancel, and that
+   of a radius of one cell for a filament or a drop;
+#. that of a least-squares parabola, or paraboloid in 3D, through the interface points of the
+   :math:`3^d` cells around it :cite:`Popinet2009`: the heights where there are enough of them, and
+   points of the reconstructed planes otherwise;
+#. the average of the height-function curvatures of its neighbors whose interface faces the same way,
+   over :math:`3^d` cells, then :math:`5^d`;
+#. the divergence of the interface normal, for structures too small for the others.
+
+The average comes after the parabola because the neighbors of a ripple of the grid scale have the
+opposite curvature, so that the surface tension would drive the ripple. Next to a wall or outflow, where
+the parabola has points on one side only, it comes first.
+
+The curvature is limited to :math:`(d - 1) / \Delta x`, that of a drop of a radius of one cell. The
+ghost cells that ``PLIC::FillWallGhosts`` fills hold planes, which have no curvature: next to such a
+wall or outflow, a cell takes the curvature of its neighbors inside the domain, first-order. The angle
+at which the interface meets the wall is not imposed. The ghost cells that ``FillWallGhosts`` keeps, such as
+those of a symmetry plane, are used as they are.
+
+The height functions of a circle are defined in most cells from about 5 cells per radius; those of a
+sphere are not in about a tenth of the cells at 13, near the diagonals of the grid. The volume fraction needs
+``PLIC::nGrowCurvature()`` filled ghost cells. The curvature amplifies noise in :math:`F` by
+:math:`1/\Delta x`: initialize it with ``PLIC::smooth_cell_fraction`` rather than by sampling.
+
+Surface force (API ref. `PLIC::ComputeSurfaceForce <https://amrex-fluids.github.io/amrex-hydro/Doxygen/html/namespacePLIC.html>`__)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The force per unit volume on a face is
+
+.. math::
+   :label: plic-surface-force
+
+   \mathbf{f} = \sigma \kappa \nabla F + \nabla_s \sigma \, |\nabla F|, \qquad
+   \nabla_s = (\mathbf{I} - \mathbf{n}\mathbf{n}) \cdot \nabla, \qquad
+   \mathbf{n} = \nabla F / |\nabla F|.
+
+The first term uses the two-point difference of :math:`F` that the projection uses for the pressure, so
+that a pressure jump :math:`\sigma\kappa` balances it exactly where :math:`\sigma\kappa` is uniform
+:cite:`Francois2006`. The curvature of a face is the mean of its two cells if both or neither are
+mixed, and that of the mixed one otherwise. The balance needs the projection and the force to share the
+same faces: a solver adds :math:`\tau\mathbf{f}/\rho_f` to the face velocity before the MAC
+projection, with the :math:`\rho_f` of that projection.
+
+The second term is the Marangoni force, along the interface, of a surface tension that varies with the
+temperature or the composition. It vanishes when :math:`\sigma` is uniform. The coefficient is a
+cell-centered field, zero in the cells where the surface tension is off.
+
+An explicit force limits the time step to that of the shortest capillary wave
+:cite:`Brackbill1992`,
+
+.. math::
+   :label: plic-capillary-dt
+
+   \Delta t < C \sqrt{\frac{(\rho_l + \rho_g) \, \Delta x^3}{\sigma}},
+
+with a constant :math:`C` that depends on the time integration.
+
+Form :eq:`plic-surface-force` balances the pressure, but the forces on a closed interface do not sum to
+zero exactly, as noted in :cite:`Popinet2009`: a moving drop slowly gains or loses momentum, by an amount
+that vanishes with the resolution.
+
+
 .. _plic-momentum:
 
 Mass and momentum (API ref. `PLIC::ComputeMassMomentumFluxes <https://amrex-fluids.github.io/amrex-hydro/Doxygen/html/namespacePLIC.html>`__)
@@ -758,7 +839,9 @@ Limitations
   coarse/fine boundaries.
 - **Contact lines.** At a wall the contact line is free: there is no prescribed static or dynamic
   contact angle.
-- **Surface tension.** The library computes no curvature or surface tension force.
+- **Surface tension.** The curvature needs cubic cells. The surface force does not conserve momentum to round-off, and
+  the curvature of a drop is in error by about 3% at 4 cells per radius and 15 to 30% at 2
+  (:ref:`plic-surface-tension`).
 - **Momentum through HydroUtils.** ``advection_type = "PLIC"`` advects :math:`F` only; a solver
   calls the mass and momentum functions directly.
 - **Time step.** The face Courant number must stay below 1 on every face.
