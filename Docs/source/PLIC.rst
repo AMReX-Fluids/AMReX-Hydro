@@ -561,15 +561,20 @@ Curvature (API ref. `PLIC::ComputeCurvature <https://amrex-fluids.github.io/amre
 drop, in the cells around the interface. Each cell takes the first of these that is defined:
 
 #. the curvature of the height function, second-order, trying the directions from the one closest to
-   the interface normal, with the mean over directions equally close;
+   the interface normal, with the mean over directions equally close. The rows of each column follow
+   the interface by up to one cell;
 #. on a structure one cell thick, a fixed curvature: zero for a film, whose two sides cancel, and that
    of a radius of one cell for a filament or a drop;
-#. the average of the height-function curvatures of its neighbors whose interface faces the same way,
-   over :math:`3^d` cells, then :math:`5^d`;
 #. that of a least-squares parabola, or paraboloid in 3D, through the interface points of the
    :math:`3^d` cells around it :cite:`Popinet2009`: the heights where there are enough of them, and
    points of the reconstructed planes otherwise;
+#. the average of the height-function curvatures of its neighbors whose interface faces the same way,
+   over :math:`3^d` cells, then :math:`5^d`;
 #. the divergence of the interface normal, for structures too small for the others.
+
+The average comes after the parabola because the neighbors of a ripple of the grid scale have the
+opposite curvature, so that the surface tension would drive the ripple. Next to a wall or outflow, where
+the parabola has points on one side only, it comes first.
 
 The curvature is limited to :math:`(d - 1) / \Delta x`, that of a drop of a radius of one cell. The
 ghost cells that ``PLIC::FillWallGhosts`` fills hold planes, which have no curvature: next to such a
@@ -578,7 +583,7 @@ at which the interface meets the wall is not imposed. The ghost cells that ``Fil
 those of a symmetry plane, are used as they are.
 
 The height functions of a circle are defined in most cells from about 5 cells per radius; those of a
-sphere are not in a third of the cells at 8, near the diagonals of the grid. The volume fraction needs
+sphere are not in about a tenth of the cells at 13, near the diagonals of the grid. The volume fraction needs
 ``PLIC::nGrowCurvature()`` filled ghost cells. The curvature amplifies noise in :math:`F` by
 :math:`1/\Delta x`: initialize it with ``PLIC::smooth_cell_fraction`` rather than by sampling.
 

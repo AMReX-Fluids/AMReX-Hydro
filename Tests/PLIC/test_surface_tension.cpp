@@ -8,6 +8,7 @@
 #include <AMReX_MultiFabUtil.H>
 #include <AMReX_Print.H>
 
+#include <limits>
 #include <utility>
 
 namespace plic_test {
@@ -118,6 +119,61 @@ void check_curvature ()
     const Real order = std::log2(e1 / e2);
     Print() << "  curvature of a drop: mean relative error " << e1 << ", " << e2 << ", order " << order << "\n";
     check(e2 < 0.02_rt && order > 1.5_rt, "the curvature of a drop converges at second order");
+}
+
+// A ripple of a plane increases its area, so its curvature must work against it: sum(kappa dF) > 0, or the
+// surface tension drives the ripple. The planes include those along the diagonals, where the interface of
+// a neighbor column lies the furthest away.
+void check_ripples ()
+{
+    constexpr int n = 24;
+    constexpr int nq = 4;
+    constexpr Real amplitude = 1.0e-3_rt;
+    const Point normals[] = {{0.0_rt, 0.0_rt, 1.0_rt}, {1.0_rt, 0.0_rt, 0.0_rt}, {1.0_rt, 0.35_rt, 0.2_rt},
+                             {1.0_rt, 1.0_rt, 0.0_rt}, {1.0_rt, 0.9_rt, 0.8_rt}, {1.0_rt, 1.0_rt, 1.0_rt},
+                             {1.0_rt, 0.7_rt, 0.45_rt}};
+    Level l(n, IntVect(1), n);
+    MultiFab dF(l.ba, l.dm, 1, l.F.nGrow());
+    Box region = l.geom.Domain();
+    region.grow(-n / 4);
+    for (auto const& m : normals) {
+#if (AMREX_SPACEDIM == 2)
+        if (m[2] == 1.0_rt && m[0] != 1.0_rt) {
+            continue;
+        }
+#endif
+        const auto gd = l.geom.data();
+        Real worst = std::numeric_limits<Real>::max();
+        for (int q = 1; q < AMREX_D_TERM((nq + 1), * (nq + 1), * (nq + 1)); ++q) {
+            const int qx = q % (nq + 1);
+            const int qy = (q / (nq + 1)) % (nq + 1);
+            const int qz = q / ((nq + 1) * (nq + 1));
+            const Real a = static_cast<Real>(M_PI) / nq;
+            const Point w{a * static_cast<Real>(qx), a * static_cast<Real>(qy), a * static_cast<Real>(qz)};
+            auto const& F_ma = l.F.arrays();
+            auto const& d_ma = dF.arrays();
+            ParallelFor(l.F, l.F.nGrowVect(), [=] AMREX_GPU_DEVICE (int box_no, int i, int j, int k) noexcept {
+                const Real F0 = PLIC::smooth_cell_fraction(i, j, k, gd, [=] (Real x, Real y, Real z) noexcept {
+                    amrex::ignore_unused(z);
+                    return -(AMREX_D_TERM(m[0] * (x - 0.507_rt), + m[1] * (y - 0.493_rt), + m[2] * (z - 0.499_rt)));
+                }, 1);
+                const Real phase = 0.3_rt + w[0] * static_cast<Real>(i) + w[1] * static_cast<Real>(j)
+                                   + w[2] * static_cast<Real>(k);
+                // Within the bounds of F, and of the cells that end the columns
+                const Real room = amrex::min(F0, 1.0_rt - F0);
+                const Real d = (room > 2.0_rt * amplitude) ? amplitude * std::cos(phase) : 0.0_rt;
+                d_ma[box_no](i, j, k) = region.contains(i, j, k) ? d : 0.0_rt;
+                F_ma[box_no](i, j, k) = F0 + d_ma[box_no](i, j, k);
+            });
+            Gpu::streamSynchronize();
+            PLIC::ComputeCurvature(l.kappa, l.F, l.geom, uniform_bc(BCType::int_dir));
+            const Real d2 = MultiFab::Dot(dF, 0, 1, 0);
+            const Real work = MultiFab::Dot(l.kappa, 0, dF, 0, 1, 0) * l.geom.CellSize(0);
+            worst = amrex::min(worst, work / d2);
+        }
+        Print() << "  ripples of the plane (" << m[0] << ", " << m[1] << ", " << m[2] << "): least work " << worst << "\n";
+        check(worst > 0.0_rt, "the surface tension opposes the ripples of a plane");
+    }
 }
 
 // A height column that crosses the interface more than once is not a height: a flat interface below a
@@ -355,6 +411,7 @@ void check_surface_tension ()
 {
     check_sliver();
     check_curvature();
+    check_ripples();
     check_wall_curvature();
     check_curvature_layout();
     check_thin();

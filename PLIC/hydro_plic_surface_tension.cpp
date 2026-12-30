@@ -139,9 +139,9 @@ void check_cubic (Geometry const& geom)
 
 int nGrowCurvature ()
 {
-    // The height columns of the first ghost layer, and the parabolic fits of the valid cells, which
+    // The height columns of the second ghost layer, and the parabolic fits of the valid cells, which
     // read the planes of the first ghost layer
-    return HeightFunctionMYC::stencil + 1;
+    return amrex::max(hf_half + hf_shift + 2, HeightFunctionMYC::stencil + 1);
 }
 
 void ComputeCurvature (MultiFab& kappa, MultiFab const& F, Geometry const& geom, BCRec const& bcrec)
@@ -194,10 +194,18 @@ void ComputeCurvature (MultiFab& kappa, MultiFab const& F, Geometry const& geom,
             if (K(i, j, k, 1) == unresolved) {
                 Real m[3];
                 myc_normal(i, j, k, Fa, m[0], m[1], m[2]);
-                // The fit reads planes in the 3^dim stencil: valid cells only
-                if (!neighbor_curvature(i, j, k, 1, Fa, K, m, kap) &&
+                // The fit comes first: the neighbors of a ripple of the grid scale have the opposite
+                // curvature, and their average would drive it. Not next to a wall, where the fit has
+                // points on one side only. It reads planes in the 3^dim stencil: valid cells only
+                const auto fit = [&] () {
+                    return vbx.contains(i, j, k) && parabolic_curvature(i, j, k, Fa, data, dxinv, kap);
+                };
+                const IntVect iv(AMREX_D_DECL(i, j, k));
+                const bool inside = data.contains(amrex::grow(Box(iv, iv), 1));
+                if (!(inside && fit()) &&
+                    !neighbor_curvature(i, j, k, 1, Fa, K, m, kap) &&
                     !neighbor_curvature(i, j, k, 2, Fa, K, m, kap) &&
-                    (!vbx.contains(i, j, k) || !parabolic_curvature(i, j, k, Fa, data, dxinv, kap)))
+                    (inside || !fit()))
                 {
                     kap = normal_divergence_curvature(i, j, k, Fa, dxinv);
                 }

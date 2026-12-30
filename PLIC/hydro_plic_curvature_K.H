@@ -44,8 +44,15 @@ graph_curvature(
          (g * std::sqrt(g));
 }
 
+//! The most cells that the rows of a height column are moved by to follow the interface (data_column).
+//! In 3D, the interface of a plane along the diagonal, in the corner columns of the 3x3 stencil, lies
+//! too far from the row of the cell for a column centered on it.
+inline constexpr int hf_shift = 1;
+
 /**
- * \brief height_column centered on cell c, for the curvature: also false where it would take
+ * \brief height_column through cell c, for the curvature, over the first rows that hold the interface:
+ *        centered on c, or moved by up to hf_shift cells (Popinet, JCP 228, 2009). H is relative to the
+ *        rows centered on c. Also false where it would take
  *        an interface from beyond the cells data. Ghost values extended from the interior planes
  *        (FillWallGhosts) have no curvature, so a second difference across the wall is wrong by O(1).
  */
@@ -62,14 +69,26 @@ data_column(
   if (!data.contains(c)) {
     return false;
   }
-  if (!data.contains(c - hf_half * ed) || !data.contains(c + hf_half * ed)) {
-    for (int s = -hf_half; s <= hf_half; ++s) {
-      if (is_mixed(F(c + s * ed)) && !data.contains(c + s * ed)) {
-        return false;
+  const auto window = [&](const int r) {
+    if (!data.contains(c + (r - hf_half) * ed) || !data.contains(c + (r + hf_half) * ed)) {
+      for (int s = r - hf_half; s <= r + hf_half; ++s) {
+        if (is_mixed(F(c + s * ed)) && !data.contains(c + s * ed)) {
+          return false;
+        }
       }
     }
+    if (!height_column(c, ed, sigma, r, F, H)) {
+      return false;
+    }
+    H += sigma * static_cast<amrex::Real>(r);
+    return true;
+  };
+  for (int r = 0; r <= hf_shift; ++r) {
+    if (window(r) || (r > 0 && window(-r))) {
+      return true;
+    }
   }
-  return height_column(c, ed, sigma, 0, F, H);
+  return false;
 }
 
 /**
